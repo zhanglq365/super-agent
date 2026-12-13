@@ -6,7 +6,7 @@ import { type UsageTracker, normalizeUsage } from '../usage/tracker.js';
 
 const MAX_STEPS = 15;
 const MAX_RETRIES = 3;
-const TOKEN_BUDGET = 50000;
+const TOKEN_BUDGET = 5000000;
 
 export async function agentLoop(
   model: any,

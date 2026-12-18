@@ -33,6 +33,9 @@ import { PluginManager } from './plugins/manager';
 import { supabasePlugin } from './plugins/supabase-plugin';
 import type { PluginDefinition } from './plugins/types';
 import { createPluginCommands } from './commands/plugin';
+import { ChannelGateway } from './channels/gateway';
+import { FeishuChannel } from './channels/feishu';
+import { createChannelCommands } from './commands/channel.js';
 
 // 显示加载 .env.local
 dotenv.config({ path: ['.env.local', '.env'] });
@@ -42,6 +45,12 @@ const client = createOpenAI({
   apiKey: process.env.DASHSCOPE_API_KEY,
 })
 const model = process.env.DASHSCOPE_MODEL ? client.chat(process.env.DASHSCOPE_MODEL as string) : createMockModel();
+
+async function connectMCP() {
+  const mockClient = new MockMCPClient();
+  const tools = await registry.registerMCPServer('github', mockClient);
+  console.log(`  已注册 ${tools.length} 个 Mock MCP 工具`);
+}
 
 // ── Registry ────────────────────────────────
 const registry = new ToolRegistry();
@@ -71,6 +80,40 @@ const availablePlugins = new Map<string, PluginDefinition>([
   ['supabase', supabasePlugin],
 ]);
 
+// ── Prompt Builder ────────────────────────────────
+const builder = new PromptBuilder()
+  .pipe('coreRules', coreRules())
+  .pipe('toolGuide', toolGuide())
+  .pipe('deferredTools', deferredTools())
+  .pipe('memoryContext', memoryContext(memoryStore))
+  .pipe('ragContext', ragContext(vectorStore))
+  .pipe('skillContext', () => skillLoader.buildPromptSection(activeSkills))
+  .pipe('sessionContext', sessionContext());
+
+function makePromptCtx(): PromptContext {
+  return {
+    toolCount: registry.getActiveTools().length,
+    deferredToolSummary: registry.getDeferredToolSummary(),
+    sessionMessageCount: 0,
+    sessionId: 'default',
+  };
+}
+
+// ── Channel Gateway ────────────────────────────────
+const gateway = new ChannelGateway({
+  model,
+  registry,
+  buildSystem: () => builder.build(makePromptCtx()),
+});
+
+const FEISHU_PORT = Number(process.env.FEISHU_PORT || '3000');
+const feishuChannel = new FeishuChannel({
+  appId: process.env.FEISHU_APP_ID || '',
+  appSecret: process.env.FEISHU_APP_SECRET || '',
+  port: FEISHU_PORT,
+});
+gateway.register(feishuChannel);
+
 // ── Commands ────────────────────────────────
 const dispatch = createDispatcher([
   ...debugCommands,
@@ -80,13 +123,8 @@ const dispatch = createDispatcher([
   ...dreamCommands,
   ...createSkillCommands(skillLoader, activeSkills),
   ...createPluginCommands(pluginManager, availablePlugins),
+  ...createChannelCommands(gateway),
 ]);
-
-async function connectMCP() {
-  const mockClient = new MockMCPClient();
-  const tools = await registry.registerMCPServer('github', mockClient);
-  console.log(`  已注册 ${tools.length} 个 Mock MCP 工具`);
-}
 
 async function main() {
   await connectMCP();
@@ -102,36 +140,23 @@ async function main() {
     }
   }
 
+  // 启动 Channel
+  console.log('  启动 Channel...');
+  await gateway.startAll();
+
   const store = new SessionStore('default');
   let messages: ModelMessage[] = [];
   const timestamps = new Map<number, number>();
   const tracker = new UsageTracker('.usage/today.jsonl');
 
-  const builder = new PromptBuilder()
-    .pipe('coreRules', coreRules())
-    .pipe('toolGuide', toolGuide())
-    .pipe('deferredTools', deferredTools())
-    .pipe('memoryContext', memoryContext(memoryStore))
-    .pipe('ragContext', ragContext(vectorStore))
-    .pipe('skillContext', () => skillLoader.buildPromptSection(activeSkills))
-    .pipe('sessionContext', sessionContext());
-
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-
-  function makePromptCtx(): PromptContext {
-    return {
-      toolCount: registry.getActiveTools().length,
-      deferredToolSummary: registry.getDeferredToolSummary(),
-      sessionMessageCount: messages.length,
-      sessionId: 'default',
-    };
-  }
 
   function ask() {
     rl.question('\nYou: ', async (input) => {
       const trimmed = input.trim();
       if (!trimmed || trimmed === 'exit') {
         console.log('Bye!');
+        await gateway.stopAll();
         await pluginManager.unloadAll();
         rl.close();
         return;

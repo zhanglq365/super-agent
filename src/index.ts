@@ -36,6 +36,8 @@ import { createPluginCommands } from './commands/plugin';
 import { ChannelGateway } from './channels/gateway';
 import { FeishuChannel } from './channels/feishu';
 import { createChannelCommands } from './commands/channel.js';
+import { HookPipeline } from './security/hooks';
+import { createSecurityCommands } from './commands/security';
 
 // 显示加载 .env.local
 dotenv.config({ path: ['.env.local', '.env'] });
@@ -68,17 +70,6 @@ registry.register(...createRagTools(vectorStore, embedFn));
 const memoryStore = new MemoryStore('.');
 memoryStore.init();
 registry.register(createMemoryTool(memoryStore));
-
-// ── Skills ────────────────────────────────
-const skillLoader = new SkillLoader('.');
-const loadedSkills = skillLoader.load();
-const activeSkills = new Set<string>();
-
-// ── Plugins ────────────────────────────────
-const pluginManager = new PluginManager(registry);
-const availablePlugins = new Map<string, PluginDefinition>([
-  ['supabase', supabasePlugin],
-]);
 
 // ── Prompt Builder ────────────────────────────────
 const builder = new PromptBuilder()
@@ -114,6 +105,43 @@ const feishuChannel = new FeishuChannel({
 });
 gateway.register(feishuChannel);
 
+// ── Skills ────────────────────────────────
+const skillLoader = new SkillLoader('.');
+const loadedSkills = skillLoader.load();
+const activeSkills = new Set<string>();
+
+// ── Plugins ────────────────────────────────
+const pluginManager = new PluginManager(registry);
+const availablePlugins = new Map<string, PluginDefinition>([
+  ['supabase', supabasePlugin],
+]);
+
+// ── Security: Hook Pipeline ────────────────────────────────
+const hookPipeline = new HookPipeline();
+
+// 示例 Pre Hook: 写文件前记录日志
+hookPipeline.registerPre('audit-log', (toolName, input) => {
+  if (toolName === 'write_file' || toolName === 'edit_file') {
+    const path = (input as any)?.path || 'unknown';
+    console.log(`  [audit] 文件写入操作: ${toolName} → ${path}`);
+  }
+  return { action: 'allow' };
+});
+
+// 示例 Post Hook: 给 bash 输出加时间戳
+hookPipeline.registerPost('bash-timestamp', (toolName, _input, output) => {
+  if (toolName === 'bash') {
+    const timestamp = new Date().toISOString();
+    return {
+      action: 'modify',
+      modifiedOutput: `[${timestamp}]\n${output}`,
+    };
+  }
+  return { action: 'allow' };
+});
+
+registry.setHookPipeline(hookPipeline);
+
 // ── Commands ────────────────────────────────
 const dispatch = createDispatcher([
   ...debugCommands,
@@ -124,6 +152,7 @@ const dispatch = createDispatcher([
   ...createSkillCommands(skillLoader, activeSkills),
   ...createPluginCommands(pluginManager, availablePlugins),
   ...createChannelCommands(gateway),
+  ...createSecurityCommands(registry, hookPipeline),
 ]);
 
 async function main() {
@@ -190,17 +219,6 @@ async function main() {
     });
   }
 
-  console.log('Super Agent v0.15 — Plugins (type "exit" to quit)');
-  console.log('快捷命令：');
-  console.log('  /plugin          — 查看插件状态');
-  console.log('  /plugin load X   — 加载插件');
-  console.log('  /plugin unload X — 卸载插件');
-  console.log('  /skill           — 查看 skills');
-  console.log('  /memory          — 查看记忆');
-  console.log('  /context         — context 占用矩阵');
-  console.log('  status           — 当前状态');
-  console.log('');
-
   const pluginList = pluginManager.list();
   if (pluginList.length > 0) {
     console.log(`  已加载 ${pluginList.length} 个插件：`);
@@ -215,6 +233,28 @@ async function main() {
     for (const s of loadedSkills) console.log(`    /${s.name} — ${s.description}`);
     console.log('');
   }
+
+  const role = registry.getRole();
+  const toolCount = registry.getActiveTools().length;
+  const hooks = hookPipeline.list();
+
+  console.log('Super Agent v0.17 — Permissions & Hooks (type "exit" to quit)');
+  console.log('快捷命令：');
+  console.log('  /role [角色]      — 查看/切换角色 (owner|collaborator|guest)');
+  console.log('  /hooks            — 查看 Hook 管线');
+  console.log('  /channel          — 查看通道');
+  console.log('  /plugin           — 查看插件');
+  console.log('  /skill            — 查看 skills');
+  console.log('  /memory           — 查看记忆');
+  console.log('');
+  console.log(`  当前角色: ${role}，可用工具: ${toolCount} 个`);
+  console.log(`  Hook: ${hooks.pre.length} 个 pre + ${hooks.post.length} 个 post`);
+  console.log('');
+  console.log('  试试：');
+  console.log('    /role guest        — 切换到 guest，bash 等工具被禁用');
+  console.log('    测试bash           — 执行 echo，会触发 post hook 加时间戳');
+  console.log('    测试危险命令        — 模型尝试 rm -rf，会被 bash classifier 拦截');
+  console.log('');
 
   if (fs.existsSync('docs')) {
     const existingSources = new Set(vectorStore.sources());

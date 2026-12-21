@@ -99,3 +99,7 @@
 {"ts":1797156668495,"model":"deepseek-v4.1-flash-1017","cost":0.010523,"inputTokens":9608,"outputTokens":183,"cacheReadTokens":0,"cacheWriteTokens":0}
 {"ts":1797156669956,"model":"deepseek-v4.1-flash-1017","cost":0.01029,"inputTokens":9780,"outputTokens":102,"cacheReadTokens":0,"cacheWriteTokens":0}
 {"ts":1797156671971,"model":"deepseek-v4.1-flash-1017","cost":0.010337,"inputTokens":10032,"outputTokens":61,"cacheReadTokens":0,"cacheWriteTokens":0}
+{"ts":1797854001933,"model":"deepseek-v4.1-flash-1017","cost":0.003965,"inputTokens":2905,"outputTokens":212,"cacheReadTokens":0,"cacheWriteTokens":0}
+{"ts":1797854002912,"model":"deepseek-v4.1-flash-1017","cost":0.003654,"inputTokens":3029,"outputTokens":125,"cacheReadTokens":0,"cacheWriteTokens":0}
+{"ts":1797854003965,"model":"deepseek-v4.1-flash-1017","cost":0.0034,"inputTokens":3180,"outputTokens":44,"cacheReadTokens":0,"cacheWriteTokens":0}
+{"ts":1797854004842,"model":"deepseek-v4.1-flash-1017","cost":0.003716,"inputTokens":3256,"outputTokens":92,"cacheReadTokens":0,"cacheWriteTokens":0}

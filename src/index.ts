@@ -38,6 +38,9 @@ import { FeishuChannel } from './channels/feishu';
 import { createChannelCommands } from './commands/channel.js';
 import { HookPipeline } from './security/hooks';
 import { createSecurityCommands } from './commands/security';
+import { CronService } from './cron/service';
+import { createCronTool } from './tools/cron-tools';
+import { createCronCommands } from './commands/cron';
 
 // 显示加载 .env.local
 dotenv.config({ path: ['.env.local', '.env'] });
@@ -142,6 +145,10 @@ hookPipeline.registerPost('bash-timestamp', (toolName, _input, output) => {
 
 registry.setHookPipeline(hookPipeline);
 
+// ── Cron Service ────────────────────────────────
+const cronService = new CronService('.');
+registry.register(createCronTool(cronService));
+
 // ── Commands ────────────────────────────────
 const dispatch = createDispatcher([
   ...debugCommands,
@@ -153,6 +160,7 @@ const dispatch = createDispatcher([
   ...createPluginCommands(pluginManager, availablePlugins),
   ...createChannelCommands(gateway),
   ...createSecurityCommands(registry, hookPipeline),
+  ...createCronCommands(cronService),
 ]);
 
 async function main() {
@@ -172,6 +180,32 @@ async function main() {
   // 启动 Channel
   console.log('  启动 Channel...');
   await gateway.startAll();
+
+  cronService.load();
+  cronService.setExecutor({
+    runAgentPrompt: async (prompt, timeout) => {
+      const cronMessages: ModelMessage[] = [{ role: 'user', content: prompt }];
+      const system = builder.build(makePromptCtx());
+      await agentLoop(model, registry, cronMessages, system);
+      const lastMsg = cronMessages[cronMessages.length - 1];
+      if (!lastMsg) return '(无输出)';
+      if (typeof lastMsg.content === 'string') return lastMsg.content;
+      if (Array.isArray(lastMsg.content)) {
+        return lastMsg.content
+          .filter((p: any) => p.type === 'text')
+          .map((p: any) => p.text)
+          .join('') || '(无输出)';
+      }
+      return String(lastMsg.content);
+    },
+    notify: (message) => {
+      console.log(`\n${message}`);
+    },
+  });
+  cronService.start();
+
+  // ... 退出时停止调度 ...
+  cronService.stop();
 
   const store = new SessionStore('default');
   let messages: ModelMessage[] = [];

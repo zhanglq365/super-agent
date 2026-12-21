@@ -25,6 +25,7 @@
     "@larksuiteoapi/node-sdk": "^1.77.0",
     "ai": "^7.0.85",
     "better-sqlite3": "^13.0.3",
+    "croner": "^11.2.0",
     "dotenv": "^17.4.2",
     "fast-glob": "^3.3.3",
     "hono": "^5.0.2",

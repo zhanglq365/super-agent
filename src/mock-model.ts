@@ -90,14 +90,19 @@ function makeUsage(prompt: any[], outputChars = 80) {
     lastPrefixHash = null;
   }
 
-  // 返回 AI SDK v5 标准字段（number），跟真实模型一致
-  // cacheCreationInputTokens 是 Anthropic provider 元数据里的字段名，AI SDK 透传
+  // 返回 AI SDK v7 (LanguageModelV3Usage) 标准结构
   return {
-    inputTokens: input,
-    outputTokens: outputTokens,
-    totalTokens: input + outputTokens,
-    cachedInputTokens: cacheRead,
-    cacheCreationInputTokens: cacheWrite,
+    inputTokens: {
+      total: input + cacheRead + cacheWrite,
+      noCache: input,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTokens,
+      text: outputTokens,
+      reasoning: 0,
+    },
   };
 }
 
@@ -303,7 +308,7 @@ function createDelayedStream(chunks: any[], delayMs = 30): ReadableStream {
 }
 
 function makeToolCallChunks(intents: ToolCallIntent[], prompt: any[]): any[] {
-  const chunks: any[] = [];
+  const chunks: any[] = [{ type: 'stream-start', warnings: [] }];
   for (const intent of intents) {
     const callId = `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const argsJson = JSON.stringify(intent.args);
@@ -320,7 +325,7 @@ function makeToolCallChunks(intents: ToolCallIntent[], prompt: any[]): any[] {
 
 export function createMockModel() {
   return {
-    specificationVersion: 'v2' as const,
+    specificationVersion: 'v3' as const,
     provider: 'mock',
     modelId: 'mock-model',
 
@@ -369,7 +374,7 @@ export function createMockModel() {
             type: 'tool-call' as const,
             toolCallId: `call-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             toolName: intent.toolName,
-            input: intent.args,
+            input: JSON.stringify(intent.args),
           })),
           finishReason: { unified: 'tool-calls' as const, raw: undefined },
           usage: makeUsage(prompt),
@@ -384,7 +389,7 @@ export function createMockModel() {
             type: 'tool-call' as const,
             toolCallId: `call-${Date.now()}`,
             toolName: intent.toolName,
-            input: intent.args,
+            input: JSON.stringify(intent.args),
           }],
           finishReason: { unified: 'tool-calls' as const, raw: undefined },
           usage: makeUsage(prompt),
@@ -412,6 +417,7 @@ export function createMockModel() {
         const reply = '重试成功！';
         const id = 'text-1';
         const chunks: any[] = [
+          { type: 'stream-start', warnings: [] },
           { type: 'text-start', id },
           ...reply.split('').map((char: string) => ({ type: 'text-delta', id, delta: char })),
           { type: 'text-end', id },
@@ -433,6 +439,7 @@ export function createMockModel() {
       const replyText = pickTextResponse(prompt);
       const id = 'text-1';
       const chunks: any[] = [
+        { type: 'stream-start', warnings: [] },
         { type: 'text-start', id },
         ...replyText.split('').map((char: string) => ({ type: 'text-delta', id, delta: char })),
         { type: 'text-end', id },

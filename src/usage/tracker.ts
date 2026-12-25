@@ -119,28 +119,37 @@ export function computeCost(model: string, usage: StepUsage): number {
 }
 
 /**
- * 把 AI SDK 返回的 usage 对象规范化成四类 token。
+ * 把 AI SDK 返回的 usage 对象规范化成四类 token（非缓存输入、输出、缓存命中、缓存写入）。
  *
- * AI SDK v5 把 cache read 标准化到顶层 `cachedInputTokens`（OpenAI、DashScope 都映射到这里）。
- * cache write 没有 AI SDK 标准字段，Anthropic provider 元数据用 `cacheCreationInputTokens`。
- * 这里把两个来源都兜一遍，以后接新 provider 就在对应位置补一行。
+ * 同时兼容：
+ * - AI SDK v7 标准结构：`usage.inputTokenDetails.{noCacheTokens, cacheReadTokens, cacheWriteTokens}`
+ * - AI SDK v5 / Provider 兼容字段：`cachedInputTokens`、`cacheCreationInputTokens`、`providerMetadata`
  */
 export function normalizeUsage(usage: any): StepUsage {
   if (!usage) return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
+  const details = usage.inputTokenDetails;
+
   const cacheRead =
-    usage.cachedInputTokens                                        // AI SDK 标准字段
-    ?? usage.providerMetadata?.openai?.cachedTokens                // OpenAI 原生
+    details?.cacheReadTokens
+    ?? usage.cachedInputTokens
+    ?? usage.providerMetadata?.openai?.cachedTokens
     ?? 0;
 
   const cacheWrite =
-    usage.cacheCreationInputTokens                                 // Anthropic SDK 直接挂顶层
-    ?? usage.providerMetadata?.anthropic?.cacheCreationInputTokens // AI SDK 走 provider 元数据
+    details?.cacheWriteTokens
+    ?? usage.cacheCreationInputTokens
+    ?? usage.providerMetadata?.anthropic?.cacheCreationInputTokens
     ?? 0;
 
-  // OpenAI 把 cached tokens 含在 inputTokens 总数里 → 减出来；Anthropic 单列 → 不用减
-  let inputTokens = usage.inputTokens ?? 0;
-  if (cacheRead && inputTokens >= cacheRead) inputTokens -= cacheRead;
+  let inputTokens: number;
+  if (typeof details?.noCacheTokens === 'number') {
+    inputTokens = details.noCacheTokens;
+  } else {
+    inputTokens = usage.inputTokens ?? 0;
+    if (cacheRead && inputTokens >= cacheRead) inputTokens -= cacheRead;
+    if (details && cacheWrite && inputTokens >= cacheWrite) inputTokens -= cacheWrite;
+  }
 
   return {
     inputTokens: Math.max(0, inputTokens),

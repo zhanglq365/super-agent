@@ -21,7 +21,7 @@ export const FeishuChannelConfigSchema = z.object({
 });
 
 export const ChannelConfigSchema = z.object({
-  feishu: FeishuChannelConfigSchema.default({}),
+  feishu: FeishuChannelConfigSchema.prefault({}),
 });
 
 export const AgentConfigSchema = z.object({
@@ -30,8 +30,13 @@ export const AgentConfigSchema = z.object({
   defaultTimeout: z.number().default(60000),
 });
 
+export const RoleSchema = z.preprocess(
+  (val) => (val === 'developer' ? 'owner' : val),
+  z.enum(['owner', 'collaborator', 'guest']).default('owner'),
+);
+
 export const SecurityConfigSchema = z.object({
-  defaultRole: z.string().default('developer'),
+  defaultRole: RoleSchema,
   auditLog: z.boolean().default(true),
   bashTimestamp: z.boolean().default(true),
 });
@@ -60,16 +65,16 @@ export const UsageConfigSchema = z.object({
 
 export const SuperAgentConfigSchema = z.object({
   version: z.string().default('1.0'),
-  model: ModelConfigSchema.default({}),
+  model: ModelConfigSchema.prefault({}),
   plugins: z.array(PluginConfigSchema).default([]),
-  channels: ChannelConfigSchema.default({}),
-  agents: AgentConfigSchema.default({}),
-  security: SecurityConfigSchema.default({}),
-  memory: MemoryConfigSchema.default({}),
-  rag: RagConfigSchema.default({}),
-  cron: CronConfigSchema.default({}),
-  session: SessionConfigSchema.default({}),
-  usage: UsageConfigSchema.default({}),
+  channels: ChannelConfigSchema.prefault({}),
+  agents: AgentConfigSchema.prefault({}),
+  security: SecurityConfigSchema.prefault({}),
+  memory: MemoryConfigSchema.prefault({}),
+  rag: RagConfigSchema.prefault({}),
+  cron: CronConfigSchema.prefault({}),
+  session: SessionConfigSchema.prefault({}),
+  usage: UsageConfigSchema.prefault({}),
 });
 
 export type SuperAgentConfig = z.infer<typeof SuperAgentConfigSchema>;

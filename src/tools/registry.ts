@@ -1,5 +1,5 @@
 import { jsonSchema } from 'ai';
-import type { MCPClient, MockMCPClient } from './mcp-client.js';
+import type { IMCPClient } from './mcp-client.js';
 import type { HookPipeline } from '../security/hooks.js';
 import type { Role } from '../security/roles.js';
 import { canUseTool } from '../security/roles.js';
@@ -22,7 +22,7 @@ const DEFAULT_MAX_RESULT_CHARS = 3000;
 
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
-  private mcpClients: Array<MCPClient | MockMCPClient> = [];
+  private mcpClients: Array<IMCPClient> = [];
 
   private exclusiveLock = false;
   private concurrentCount = 0;
@@ -46,7 +46,7 @@ export class ToolRegistry {
 
   async registerMCPServer(
     serverName: string,
-    client: MCPClient | MockMCPClient,
+    client: IMCPClient,
   ): Promise<string[]> {
     await client.connect();
     this.mcpClients.push(client);
@@ -138,6 +138,8 @@ export class ToolRegistry {
 
   getDeferredToolSummary(): string {
     const deferred = this.getAll().filter(tool => {
+      if (tool.profile && !tool.profile.includes(this.activeProfile)) return false;
+      if (!canUseTool(this.currentRole, tool.name)) return false;
       return tool.shouldDefer && !this.discoveredTools.has(tool.name);
     });
 
@@ -162,7 +164,7 @@ export class ToolRegistry {
 
     for (const name of names) {
       const tool = this.tools.get(name);
-      if (tool && tool.name !== 'tool_search') {
+      if (tool && tool.name !== 'tool_search' && canUseTool(this.currentRole, tool.name)) {
         results.push(tool);
         this.discoveredTools.add(tool.name);
       }
@@ -177,6 +179,7 @@ export class ToolRegistry {
 
     for (const tool of this.tools.values()) {
       if (tool.profile && !tool.profile.includes(this.activeProfile)) continue;
+      if (!canUseTool(this.currentRole, tool.name)) continue;
 
       const schemaSize = JSON.stringify({
         name: tool.name,
@@ -224,9 +227,19 @@ export class ToolRegistry {
     for (const resolve of waiting) resolve();
   }
 
-  toAISDKFormat(): Record<string, any> {
+  toAISDKFormat(exclude?: Set<string>): Record<string, any> {
+    return this.buildAISDKTools(exclude, false);
+  }
+
+  toAISDKFormatUnlocked(exclude?: Set<string>): Record<string, any> {
+    return this.buildAISDKTools(exclude, true);
+  }
+
+  private buildAISDKTools(exclude?: Set<string>, skipLock = false): Record<string, any> {
     const result: Record<string, any> = {};
-    const activeTools = this.getActiveTools();
+    const activeTools = this.getActiveTools().filter(
+      tool => !exclude?.has(tool.name),
+    );
 
     for (const tool of activeTools) {
       const maxChars = tool.maxResultChars;
@@ -263,10 +276,12 @@ export class ToolRegistry {
             }
           }
 
-          if (isSafe) {
-            await registry.acquireConcurrent();
-          } else {
-            await registry.acquireExclusive();
+          if (!skipLock) {
+            if (isSafe) {
+              await registry.acquireConcurrent();
+            } else {
+              await registry.acquireExclusive();
+            }
           }
           try {
             const raw = await executeFn(input);
@@ -283,10 +298,12 @@ export class ToolRegistry {
 
             return output;
           } finally {
-            if (isSafe) {
-              registry.releaseConcurrent();
-            } else {
-              registry.releaseExclusive();
+            if (!skipLock) {
+              if (isSafe) {
+                registry.releaseConcurrent();
+              } else {
+                registry.releaseExclusive();
+              }
             }
           }
         },

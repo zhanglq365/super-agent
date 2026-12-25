@@ -15,7 +15,9 @@ export const memoryCommands: CommandHandler[] = [
     const query = cmd.slice('/memory search '.length).trim();
     const results = ctx.memoryStore!.search(query);
     console.log(`\n[记忆搜索] "${query}" → ${results.length} 条结果`);
-    for (const e of results) console.log(`  [${e.type}] ${e.name} — ${e.description}`);
+    for (const hit of results) {
+      console.log(`  [${hit.entry.type}] ${hit.entry.name} — ${hit.entry.description}`);
+    }
     console.log('');
     return true;
   },

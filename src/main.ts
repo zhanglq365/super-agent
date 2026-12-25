@@ -68,6 +68,7 @@ async function connectMCP() {
 
 // ── Registry ────────────────────────────────
 const registry = new ToolRegistry();
+registry.setRole(config.security.defaultRole);
 registry.register(...allTools);
 registry.register(createToolSearchTool(registry));
 
@@ -76,10 +77,12 @@ const vectorStore = new SqliteVectorStore('knowledge.db');
 const embedFn = process.env.DASHSCOPE_API_KEY
   ? createDashScopeEmbedder(process.env.DASHSCOPE_API_KEY)
   : createMockEmbedder();
-registry.register(...createRagTools(vectorStore, embedFn));
+if (config.rag.enabled) {
+  registry.register(...createRagTools(vectorStore, embedFn));
+}
 
 // ── Memory ────────────────────────────────
-const memoryStore = new MemoryStore('.');
+const memoryStore = new MemoryStore(config.memory.dataDir);
 memoryStore.init();
 registry.register(createMemoryTool(memoryStore));
 
@@ -93,14 +96,16 @@ const builder = new PromptBuilder()
   .pipe('skillContext', () => skillLoader.buildPromptSection(activeSkills))
   .pipe('sessionContext', sessionContext());
 
-function makePromptCtx(): PromptContext {
+function makePromptCtx(sessionMessageCount = 0): PromptContext {
   return {
     toolCount: registry.getActiveTools().length,
     deferredToolSummary: registry.getDeferredToolSummary(),
-    sessionMessageCount: 0,
-    sessionId: 'default',
+    sessionMessageCount,
+    sessionId: config.session.id,
   };
 }
+
+const tracker = new UsageTracker(config.usage.trackingFile);
 
 // ── Channel Gateway ────────────────────────────────
 const gateway = new ChannelGateway({
@@ -125,14 +130,9 @@ const activeSkills = new Set<string>();
 
 // ── Plugins ────────────────────────────────
 const pluginManager = new PluginManager(registry);
-const availablePlugins = new Map<string, PluginDefinition>([]);
-for (const pluginCfg of config.plugins) {
-  const def = availablePlugins.get(pluginCfg.name);
-  if (!def) { console.log(`  ✗ ${pluginCfg.name} — 未知插件`); continue; }
-  if (!pluginCfg.enabled) { console.log(`  - ${pluginCfg.name} — 已禁用`); continue; }
-  const tools = await pluginManager.load(def);
-  console.log(`  ✓ ${pluginCfg.name} — ${tools.length} 个工具`);
-}
+const availablePlugins = new Map<string, PluginDefinition>([
+  ['supabase', supabasePlugin],
+]);
 
 
 // ── Security: Hook Pipeline ────────────────────────────────
@@ -165,13 +165,16 @@ if (config.security.bashTimestamp) {
 registry.setHookPipeline(hookPipeline);
 
 // ── Cron Service ────────────────────────────────
-const cronService = new CronService('.');
-registry.register(createCronTool(cronService));
+const cronService = new CronService(config.cron.dataDir);
+if (config.cron.enabled) {
+  registry.register(createCronTool(cronService));
+}
 
 // ── Sub-Agent ────────────────────────────────────────
 const agentRegistry = new SubAgentRegistry({
   maxSpawnDepth: config.agents.maxSpawnDepth,
   maxConcurrent: config.agents.maxConcurrent,
+  defaultTimeout: config.agents.defaultTimeout,
 });
 
 function getSpawnCtx(): SpawnContext {
@@ -204,14 +207,23 @@ const dispatch = createDispatcher([
 export async function startAgent() {
   await connectMCP();
 
-  // 启动时自动加载插件
+  // 按配置文件加载已启用的插件
   console.log('  加载插件...');
-  for (const [name, def] of availablePlugins) {
+  for (const pluginCfg of config.plugins) {
+    const def = availablePlugins.get(pluginCfg.name);
+    if (!def) {
+      console.log(`  ✗ ${pluginCfg.name} — 未知插件`);
+      continue;
+    }
+    if (!pluginCfg.enabled) {
+      console.log(`  - ${pluginCfg.name} — 已禁用`);
+      continue;
+    }
     try {
-      const tools = await pluginManager.load(def);
-      console.log(`  ✓ ${name} — ${tools.length} 个工具`);
+      const tools = await pluginManager.load(def, pluginCfg.config);
+      console.log(`  ✓ ${pluginCfg.name} — ${tools.length} 个工具`);
     } catch {
-      console.log(`  ✗ ${name} — 加载失败`);
+      console.log(`  ✗ ${pluginCfg.name} — 加载失败`);
     }
   }
 
@@ -220,53 +232,87 @@ export async function startAgent() {
   await gateway.startAll();
 
   // 启动 Cron
-  cronService.load();
-  cronService.setExecutor({
-    runAgentPrompt: async (prompt, timeout) => {
-      const cronMessages: ModelMessage[] = [{ role: 'user', content: prompt }];
-      const system = builder.build(makePromptCtx());
-      await agentLoop(model, registry, cronMessages, system);
-      const lastMsg = cronMessages[cronMessages.length - 1];
-      if (!lastMsg) return '(无输出)';
-      if (typeof lastMsg.content === 'string') return lastMsg.content;
-      if (Array.isArray(lastMsg.content)) {
-        return lastMsg.content
-          .filter((p: any) => p.type === 'text')
-          .map((p: any) => p.text)
-          .join('') || '(无输出)';
-      }
-      return String(lastMsg.content);
-    },
-    notify: (message) => {
-      console.log(`\n${message}`);
-    },
-  });
-  cronService.start();
+  if (config.cron.enabled) {
+    cronService.load();
+    cronService.setExecutor({
+      runAgentPrompt: async (prompt, timeout) => {
+        const cronMessages: ModelMessage[] = [{ role: 'user', content: prompt }];
+        const system = builder.build(makePromptCtx(cronMessages.length));
+        await agentLoop(
+          model,
+          registry,
+          cronMessages,
+          system,
+          tracker,
+          '[cron]',
+          undefined,
+          timeout ? AbortSignal.timeout(timeout) : undefined,
+        );
+        const lastMsg = cronMessages[cronMessages.length - 1];
+        if (!lastMsg) return '(无输出)';
+        if (typeof lastMsg.content === 'string') return lastMsg.content;
+        if (Array.isArray(lastMsg.content)) {
+          return lastMsg.content
+            .filter((p: any) => p.type === 'text')
+            .map((p: any) => p.text)
+            .join('') || '(无输出)';
+        }
+        return String(lastMsg.content);
+      },
+      notify: (message) => {
+        console.log(`\n${message}`);
+      },
+    });
+    cronService.start();
+  }
 
-  // ... 退出时停止调度 ...
-  cronService.stop();
-
-  const store = new SessionStore('default');
+  const store = new SessionStore(config.session.id);
+  const shouldContinue = process.argv.includes('--continue') || process.argv.includes('-c');
   let messages: ModelMessage[] = [];
   const timestamps = new Map<number, number>();
-  const tracker = new UsageTracker('.usage/today.jsonl');
+
+  if (shouldContinue && store.exists()) {
+    messages = store.load();
+    const now = Date.now();
+    messages.forEach((_, idx) => timestamps.set(idx, now));
+    console.log(`  [会话] 已恢复会话 "${config.session.id}"（共 ${messages.length} 条历史消息）`);
+  }
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
+  let shuttingDown = false;
+
+  async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cronService.stop();
+    await gateway.stopAll();
+    await pluginManager.unloadAll();
+    await registry.closeAllMCP();
+    rl.close();
+  }
+
+  process.once('SIGINT', () => {
+    console.log('\n收到中断信号，正在清理资源...');
+    void shutdown().then(() => process.exit(0));
+  });
+  process.once('SIGTERM', () => {
+    void shutdown().then(() => process.exit(0));
+  });
 
   function ask() {
     rl.question('\nYou: ', async (input) => {
       const trimmed = input.trim();
       if (!trimmed || trimmed === 'exit') {
         console.log('Bye!');
-        await gateway.stopAll();
-        await pluginManager.unloadAll();
-        rl.close();
+        await shutdown();
         return;
       }
 
       const ctx: CommandContext = {
         messages, timestamps, registry, builder, tracker,
-        sessionStore: store, model, makePromptCtx, ask,
+        sessionStore: store, model,
+        makePromptCtx: () => makePromptCtx(messages.length),
+        ask,
         memoryStore, vectorStore,
       };
       const handled = dispatch(trimmed, ctx);
@@ -278,7 +324,7 @@ export async function startAgent() {
       timestamps.set(messages.length - 1, Date.now());
       store.append(userMsg);
 
-      const currentSystem = builder.build(makePromptCtx());
+      const currentSystem = builder.build(makePromptCtx(messages.length));
       const beforeLen = messages.length;
       const trace = await LocalTraceRecorder.start({
         sessionId: config.session.id,
@@ -354,16 +400,17 @@ export async function startAgent() {
   console.log('    测试危险命令        — 模型尝试 rm -rf，会被 bash classifier 拦截');
   console.log('');
 
-  if (fs.existsSync('docs')) {
+  const docsDir = config.rag.docsDir;
+  if (config.rag.enabled && fs.existsSync(docsDir)) {
     const existingSources = new Set(vectorStore.sources());
-    const files = fs.readdirSync('docs')
+    const files = fs.readdirSync(docsDir)
       .filter(f => f.endsWith('.md'))
-      .filter(f => !existingSources.has(`docs/${f}`)); // 过滤已导入文档
+      .filter(f => !existingSources.has(`${docsDir}/${f}`)); // 过滤已导入文档
 
     if (files.length > 0) {
       console.log(`  发现 ${files.length} 个文档，自动导入知识库...`);
       for (const f of files) {
-        const path = `docs/${f}`;
+        const path = `${docsDir}/${f}`;
         const text = fs.readFileSync(path, 'utf-8');
         const chunks = chunkDocument(path, text);
         const embeddings = await embed(embedFn, chunks.map(c => c.text));

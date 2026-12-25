@@ -11,7 +11,10 @@
     "start": "tsx src/index.ts",
     "init": "tsx src/index.ts init",
     "continue": "tsx src/index.ts --continue",
-    "trace:inspect": "tsx src/trace/inspect.ts"
+    "trace:inspect": "tsx src/trace/inspect.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "test": "tsx --test 'tests/**/*.test.ts'"
   },
   "keywords": [],
   "author": "",

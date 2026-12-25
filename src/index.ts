@@ -24,7 +24,7 @@ import { SqliteVectorStore } from './rag/sqlite-store.js';
 import { createRagTools } from './tools/rag-tools';
 import { chunkDocument } from './rag/chunker';
 import { memoryContext, ragContext } from './context/prompt-pipes';
-import { VectorStore } from './rag/store';
+// import { VectorStore } from './rag/store';
 import { ragCommands } from './commands/rag';
 import { dreamCommands } from './commands/dream';
 import { SkillLoader } from './skills/loader';
@@ -41,6 +41,10 @@ import { createSecurityCommands } from './commands/security';
 import { CronService } from './cron/service';
 import { createCronTool } from './tools/cron-tools';
 import { createCronCommands } from './commands/cron';
+import { SubAgentRegistry } from './agents/registry.js';
+import { createSpawnTool } from './tools/spawn-tools.js';
+import { createAgentCommands } from './commands/agent.js';
+import type { SpawnContext } from './agents/spawn.js';
 
 // 显示加载 .env.local
 dotenv.config({ path: ['.env.local', '.env'] });
@@ -149,6 +153,21 @@ registry.setHookPipeline(hookPipeline);
 const cronService = new CronService('.');
 registry.register(createCronTool(cronService));
 
+// ── Sub-Agent ────────────────────────────────────────
+const agentRegistry = new SubAgentRegistry({ maxSpawnDepth: 1, maxConcurrent: 3 });
+
+function getSpawnCtx(): SpawnContext {
+  return {
+    model,
+    registry,
+    agentRegistry,
+    buildSystem: () => builder.build(makePromptCtx()),
+    currentDepth: 0,
+  };
+}
+
+registry.register(createSpawnTool(agentRegistry, getSpawnCtx));
+
 // ── Commands ────────────────────────────────
 const dispatch = createDispatcher([
   ...debugCommands,
@@ -161,6 +180,7 @@ const dispatch = createDispatcher([
   ...createChannelCommands(gateway),
   ...createSecurityCommands(registry, hookPipeline),
   ...createCronCommands(cronService),
+  ...createAgentCommands(agentRegistry),
 ]);
 
 async function main() {

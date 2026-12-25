@@ -15,7 +15,10 @@ pnpm-debug.log*
 .eslintcache
 .stylelintcache
 
-.trae
-.claude
-
 *.local
+.env
+.sessions/
+.memory/
+.usage/
+.cron/
+super-agent.config.json

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { type ModelMessage } from 'ai'
 import { createOpenAI } from '@ai-sdk/openai';
 import { createInterface } from 'node:readline'; // 用于读取用户输入
-import { ToolRegistry } from './tools/registry';
+import { ToolRegistry, type ToolScope } from './tools/registry';
 import { allTools } from './tools';
 import { agentLoop } from './agent/loop';
 import { createMockModel } from './mock-model';
@@ -96,12 +96,16 @@ const builder = new PromptBuilder()
   .pipe('skillContext', () => skillLoader.buildPromptSection(activeSkills))
   .pipe('sessionContext', sessionContext());
 
-function makePromptCtx(sessionMessageCount = 0): PromptContext {
+function makePromptCtx(
+  scope: ToolScope = registry,
+  sessionId = config.session.id,
+  sessionMessageCount = 0,
+): PromptContext {
   return {
-    toolCount: registry.getActiveTools().length,
-    deferredToolSummary: registry.getDeferredToolSummary(),
+    toolCount: scope.getActiveTools().length,
+    deferredToolSummary: scope.getDeferredToolSummary(),
     sessionMessageCount,
-    sessionId: config.session.id,
+    sessionId,
   };
 }
 
@@ -111,7 +115,12 @@ const tracker = new UsageTracker(config.usage.trackingFile);
 const gateway = new ChannelGateway({
   model,
   registry,
-  buildSystem: () => builder.build(makePromptCtx()),
+  tracker,
+  defaultRole: config.security.defaultRole,
+  buildSystem: (ctx) =>
+    builder.build(
+      makePromptCtx(ctx?.scope ?? registry, ctx?.sessionId ?? 'channel', ctx?.messageCount ?? 0),
+    ),
 });
 
 if (config.channels.feishu.enabled) {
@@ -182,7 +191,11 @@ function getSpawnCtx(): SpawnContext {
     model,
     registry,
     agentRegistry,
-    buildSystem: () => builder.build(makePromptCtx()),
+    tracker,
+    buildSystem: (ctx) =>
+      builder.build(
+        makePromptCtx(ctx?.scope ?? registry, ctx?.sessionId ?? config.session.id, ctx?.messageCount ?? 0),
+      ),
     currentDepth: 0,
   };
 }
@@ -236,18 +249,16 @@ export async function startAgent() {
     cronService.load();
     cronService.setExecutor({
       runAgentPrompt: async (prompt, timeout) => {
+        const cronSessionId = `cron:${Date.now()}`;
+        const cronScope = registry.createScope({ sessionId: cronSessionId });
         const cronMessages: ModelMessage[] = [{ role: 'user', content: prompt }];
-        const system = builder.build(makePromptCtx(cronMessages.length));
-        await agentLoop(
-          model,
-          registry,
-          cronMessages,
-          system,
+        const system = builder.build(makePromptCtx(cronScope, cronSessionId, cronMessages.length));
+        await agentLoop(model, cronScope, cronMessages, system, {
           tracker,
-          '[cron]',
-          undefined,
-          timeout ? AbortSignal.timeout(timeout) : undefined,
-        );
+          tag: '[cron]',
+          signal: timeout ? AbortSignal.timeout(timeout) : undefined,
+          sessionId: cronSessionId,
+        });
         const lastMsg = cronMessages[cronMessages.length - 1];
         if (!lastMsg) return '(无输出)';
         if (typeof lastMsg.content === 'string') return lastMsg.content;
@@ -266,15 +277,19 @@ export async function startAgent() {
     cronService.start();
   }
 
+  const cliScope = registry.createScope({ sessionId: config.session.id });
   const store = new SessionStore(config.session.id);
   const shouldContinue = process.argv.includes('--continue') || process.argv.includes('-c');
   let messages: ModelMessage[] = [];
   const timestamps = new Map<number, number>();
 
   if (shouldContinue && store.exists()) {
-    messages = store.load();
-    const now = Date.now();
-    messages.forEach((_, idx) => timestamps.set(idx, now));
+    const entries = store.loadEntries();
+    entries.forEach((entry, idx) => {
+      messages.push(entry.message);
+      const ts = Date.parse(entry.timestamp);
+      timestamps.set(idx, Number.isNaN(ts) ? Date.now() : ts);
+    });
     console.log(`  [会话] 已恢复会话 "${config.session.id}"（共 ${messages.length} 条历史消息）`);
   }
 
@@ -309,9 +324,9 @@ export async function startAgent() {
       }
 
       const ctx: CommandContext = {
-        messages, timestamps, registry, builder, tracker,
+        messages, timestamps, registry: cliScope, builder, tracker,
         sessionStore: store, model,
-        makePromptCtx: () => makePromptCtx(messages.length),
+        makePromptCtx: () => makePromptCtx(cliScope, config.session.id, messages.length),
         ask,
         memoryStore, vectorStore,
       };
@@ -324,7 +339,7 @@ export async function startAgent() {
       timestamps.set(messages.length - 1, Date.now());
       store.append(userMsg);
 
-      const currentSystem = builder.build(makePromptCtx(messages.length));
+      const currentSystem = builder.build(makePromptCtx(cliScope, config.session.id, messages.length));
       const beforeLen = messages.length;
       const trace = await LocalTraceRecorder.start({
         sessionId: config.session.id,
@@ -334,14 +349,14 @@ export async function startAgent() {
       try {
         await agentLoop(
           model,
-          registry,
+          cliScope,
           messages,
           currentSystem,
-          tracker,
-          undefined,
-          undefined,
-          undefined,
-          trace,
+          {
+            tracker,
+            trace,
+            sessionId: config.session.id,
+          },
         );
         await trace.finish('completed');
         console.log(`  [Trace] ${trace.filePath}`);
@@ -378,8 +393,8 @@ export async function startAgent() {
     console.log('');
   }
 
-  const role = registry.getRole();
-  const toolCount = registry.getActiveTools().length;
+  const role = cliScope.getRole();
+  const toolCount = cliScope.getActiveTools().length;
   const hooks = hookPipeline.list();
 
   console.log('Super Agent v0.17 — Permissions & Hooks (type "exit" to quit)');

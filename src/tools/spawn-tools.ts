@@ -1,9 +1,9 @@
-import type { ToolDefinition } from './registry.js';
+import type { ToolDefinition, ToolExecutionContext } from './registry.js';
 import type { SubAgentRegistry } from '../agents/registry.js';
 import { spawnAgent, spawnParallel, type SpawnContext } from '../agents/spawn.js';
 
 export function createSpawnTool(
-  agentRegistry: SubAgentRegistry,
+  _agentRegistry: SubAgentRegistry,
   getSpawnCtx: () => SpawnContext,
 ): ToolDefinition {
   return {
@@ -25,14 +25,24 @@ export function createSpawnTool(
     },
     isConcurrencySafe: false,
     isReadOnly: true,
-    execute: async (input: { task?: string; tasks?: string[] }) => {
-      const ctx = getSpawnCtx();
+    execute: async (
+      input: { task?: string; tasks?: string[] },
+      execCtx?: ToolExecutionContext,
+    ) => {
+      const baseCtx = getSpawnCtx();
+      const ctx: SpawnContext = {
+        ...baseCtx,
+        registry: execCtx?.scope ?? baseCtx.registry,
+        currentDepth: execCtx?.depth ?? baseCtx.currentDepth,
+        signal: execCtx?.signal ?? baseCtx.signal,
+        sessionId: execCtx?.sessionId ?? baseCtx.sessionId,
+      };
 
       if (input.tasks && input.tasks.length > 0) {
         const requests = input.tasks.map(t => ({ task: t }));
         const results = await spawnParallel(requests, ctx);
         return results.map((r, i) =>
-          `## 子 Agent ${i + 1}: ${r.task.slice(0, 40)}\n\n${r.result}`
+          `## 子 Agent ${i + 1}: ${r.task.slice(0, 40)}\n\n${r.result}`,
         ).join('\n\n---\n\n');
       }
 

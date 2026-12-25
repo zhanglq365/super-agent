@@ -1,5 +1,5 @@
 import type { ModelMessage } from 'ai';
-import type { ToolRegistry } from '../tools/registry.js';
+import type { ToolScope } from '../tools/registry.js';
 import type { PromptBuilder, PromptContext } from '../context/prompt-builder.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import type { SessionStore } from '../session/store.js';
@@ -8,7 +8,7 @@ import type { MemoryStore } from '../memory/store.js';
 export interface CommandContext {
   messages: ModelMessage[];
   timestamps: Map<number, number>;
-  registry: ToolRegistry;
+  registry: ToolScope;
   builder: PromptBuilder;
   tracker: UsageTracker;
   sessionStore: SessionStore;

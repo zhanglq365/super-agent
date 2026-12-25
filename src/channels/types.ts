@@ -1,4 +1,5 @@
 export interface IncomingMessage {
+  messageId?: string;
   channelId: string;
   senderId: string;
   senderName: string;

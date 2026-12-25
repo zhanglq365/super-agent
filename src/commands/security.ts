@@ -1,26 +1,27 @@
 import type { CommandHandler } from './index.js';
-import type { ToolRegistry } from '../tools/registry.js';
+import type { ToolScope } from '../tools/registry.js';
 import type { HookPipeline } from '../security/hooks.js';
 import type { Role } from '../security/roles.js';
 
 export function createSecurityCommands(
-  registry: ToolRegistry,
+  fallbackScope: ToolScope,
   hookPipeline: HookPipeline,
 ): CommandHandler[] {
   return [
     // /role [owner|collaborator|guest]
-    (cmd, _ctx) => {
+    (cmd, ctx) => {
       const match = cmd.match(/^\/role(?:\s+(owner|collaborator|guest))?$/);
       if (!match) return false;
 
+      const scope = ctx.registry ?? fallbackScope;
       if (match[1]) {
         const role = match[1] as Role;
-        registry.setRole(role);
-        const toolCount = registry.getActiveTools().length;
+        scope.setRole(role);
+        const toolCount = scope.getActiveTools().length;
         console.log(`\n[security] 角色切换为 ${role}，可用工具: ${toolCount} 个\n`);
       } else {
-        const role = registry.getRole();
-        const toolCount = registry.getActiveTools().length;
+        const role = scope.getRole();
+        const toolCount = scope.getActiveTools().length;
         console.log(`\n[security] 当前角色: ${role}，可用工具: ${toolCount} 个\n`);
       }
       return true;

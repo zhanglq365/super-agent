@@ -10,20 +10,24 @@ export interface SessionEntry {
   message: ModelMessage;
 }
 
-export class SessionStore {
-  private dir: string;
-  private sessionId: string;
+export function sanitizeSessionId(sessionId: string): string {
+  return sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'default';
+}
 
-  constructor(sessionId: string = 'default') {
-    this.sessionId = sessionId;
-    this.dir = SESSION_DIR;
+export class SessionStore {
+  private readonly dir: string;
+  private readonly safeId: string;
+
+  constructor(sessionId: string = 'default', baseDir: string = '.') {
+    this.safeId = sanitizeSessionId(sessionId);
+    this.dir = join(baseDir, SESSION_DIR);
     if (!existsSync(this.dir)) {
       mkdirSync(this.dir, { recursive: true });
     }
   }
 
   private get filePath(): string {
-    return join(this.dir, `${this.sessionId}.jsonl`);
+    return join(this.dir, `${this.safeId}.jsonl`);
   }
 
   append(message: ModelMessage): void {
@@ -41,22 +45,28 @@ export class SessionStore {
     }
   }
 
-  load(): ModelMessage[] {
+  loadEntries(): SessionEntry[] {
     if (!existsSync(this.filePath)) return [];
     const content = readFileSync(this.filePath, 'utf-8').trim();
     if (!content) return [];
 
-    const messages: ModelMessage[] = [];
+    const entries: SessionEntry[] = [];
     for (const line of content.split('\n')) {
       if (!line.trim()) continue;
       try {
         const entry: SessionEntry = JSON.parse(line);
-        if (entry.type === 'message') {
-          messages.push(entry.message);
+        if (entry.type === 'message' && entry.message) {
+          entries.push(entry);
         }
-      } catch { /* skip malformed lines */ }
+      } catch {
+        /* skip malformed lines */
+      }
     }
-    return messages;
+    return entries;
+  }
+
+  load(): ModelMessage[] {
+    return this.loadEntries().map(e => e.message);
   }
 
   exists(): boolean {

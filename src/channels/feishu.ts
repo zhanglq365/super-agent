@@ -59,6 +59,7 @@ export class FeishuChannel implements ChannelDefinition {
 
         if (text && this.messageHandler) {
           this.messageHandler({
+            messageId: data.message.message_id,
             channelId: data.message.chat_id,
             senderId: data.sender.sender_id?.open_id || 'unknown',
             senderName: data.sender.sender_id?.open_id || 'unknown',
@@ -121,6 +122,7 @@ export class FeishuChannel implements ChannelDefinition {
           const text = content.text?.replace(/@_user_\d+/g, '').trim();
           if (text && this.messageHandler) {
             this.messageHandler({
+              messageId: event.message.message_id,
               channelId: event.message.chat_id || 'web-test',
               senderId: event.sender?.sender_id?.open_id || 'web-dashboard',
               senderName: event.sender?.sender_id?.open_id || 'web-dashboard',

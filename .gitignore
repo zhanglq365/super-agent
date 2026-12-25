@@ -21,4 +21,5 @@ pnpm-debug.log*
 .memory/
 .usage/
 .cron/
+.traces/
 super-agent.config.json

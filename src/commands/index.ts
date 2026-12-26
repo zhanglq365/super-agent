@@ -4,6 +4,7 @@ import type { PromptBuilder, PromptContext } from '../context/prompt-builder.js'
 import type { UsageTracker } from '../usage/tracker.js';
 import type { SessionStore } from '../session/store.js';
 import type { MemoryStore } from '../memory/store.js';
+import type { TurnResult } from '../runtime/turn-runner.js';
 
 export interface CommandContext {
   messages: ModelMessage[];
@@ -15,6 +16,7 @@ export interface CommandContext {
   model: any;
   makePromptCtx: () => PromptContext;
   ask: () => void;
+  runTurn?: (input: string) => Promise<TurnResult>;
   memoryStore?: MemoryStore;
   [key: string]: any;
 }

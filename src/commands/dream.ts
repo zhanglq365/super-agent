@@ -20,6 +20,14 @@ export const dreamCommands: CommandHandler[] = [
     if (cmd !== '/dream' && cmd !== 'dream') return false;
     console.log('\n[dream] 开始记忆整理...');
 
+    if (ctx.runTurn) {
+      void ctx.runTurn(DREAM_PROMPT).finally(() => {
+        console.log(`  [dream 完成]\n`);
+        ctx.ask();
+      });
+      return 'async';
+    }
+
     const userMsg: ModelMessage = { role: 'user', content: DREAM_PROMPT };
     ctx.messages.push(userMsg);
     ctx.timestamps.set(ctx.messages.length - 1, Date.now());

@@ -1,19 +1,18 @@
-import type { ModelMessage } from 'ai';
 import type { ChannelDefinition, IncomingMessage, OutgoingMessage } from './types.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { SystemPromptBuildContext } from '../agents/spawn.js';
 import type { Role } from '../security/roles.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import { SessionManager } from '../session/manager.js';
-import { agentLoop } from '../agent/loop.js';
-import { LocalTraceRecorder } from '../trace/recorder.js';
-import { runWithLogContext } from '../observability/logger.js';
+import { createTurnRunner, type TurnRunner } from '../runtime/turn-runner.js';
 
 export interface GatewayOptions {
   model: any;
   registry: ToolRegistry;
   buildSystem: (ctx?: SystemPromptBuildContext) => string;
   sessionManager?: SessionManager;
+  /** 可选统一 TurnRunner（未传时内部自动构建） */
+  turnRunner?: TurnRunner;
   baseDir?: string;
   traceDir?: string;
   enableTrace?: boolean;
@@ -31,18 +30,31 @@ const DEFAULT_MAX_DEDUP_ENTRIES = 1000;
 export class ChannelGateway {
   private channels = new Map<string, ChannelDefinition>();
   private readonly sessionManager: SessionManager;
+  private readonly turnRunner: TurnRunner;
   private readonly seenMessages = new Map<string, number>();
   private readonly options: GatewayOptions;
 
   constructor(options: GatewayOptions) {
     this.options = options;
     this.sessionManager =
+      options.turnRunner?.sessionManager ??
       options.sessionManager ??
       new SessionManager({
         registry: options.registry,
         baseDir: options.baseDir ?? '.',
         defaultRole: options.defaultRole,
         persist: options.persistSessions ?? true,
+      });
+    this.turnRunner =
+      options.turnRunner ??
+      createTurnRunner({
+        model: options.model,
+        registry: options.registry,
+        sessionManager: this.sessionManager,
+        buildSystem: options.buildSystem,
+        tracker: options.tracker,
+        traceDir: options.traceDir,
+        enableTrace: options.enableTrace ?? false,
       });
   }
 
@@ -106,8 +118,8 @@ export class ChannelGateway {
   /**
    * 处理单条入站消息：
    * 1. 基于 messageId 幂等去重（防止 Webhook/WS 重试导致重复执行）
-   * 2. 基于 sessionKey 进入串行队列（同用户顺序排队，不同用户并行）
-   * 3. 使用独立的 SessionToolScope、LoopDetector 与 SessionStore 持久化
+   * 2. 委托给统一 TurnRunner（自动完成护栏、FinOps、串行队列、Compaction 游标持久化与降级）
+   * 3. 将回复路由回对应 Channel
    */
   async dispatchMessage(channelName: string, msg: IncomingMessage): Promise<boolean> {
     if (this.isDuplicate(channelName, msg.messageId)) {
@@ -122,107 +134,38 @@ export class ChannelGateway {
       console.log(`\n  [${channelName}] ${msg.senderName}: ${msg.text}`);
     }
 
-    try {
-      await this.sessionManager.runExclusive(sessionKey, async (session) => {
-        const userMsg: ModelMessage = { role: 'user', content: msg.text };
-        session.messages.push(userMsg);
-        session.timestamps.set(session.messages.length - 1, Date.now());
-        session.store?.append(userMsg);
+    const result = await this.turnRunner.runTurn({
+      sessionId: sessionKey,
+      input: msg.text,
+      channel: channelName,
+      tag: `[${sessionKey}]`,
+      silent: this.options.silent,
+      enableTrace: this.options.enableTrace,
+    });
 
-        const system = this.options.buildSystem({
-          scope: session.toolScope,
-          sessionId: sessionKey,
-          messageCount: session.messages.length,
-        });
-
-        // 持久化游标：若本轮中途触发 compaction，keptMessages 已随检查点落盘，
-        // 游标前移至 keptMessages.length 可防止本轮结束时重复写入同一批消息。
-        let persistedCursor = session.messages.length;
-        const ac = new AbortController();
-        session.activeAbort = ac;
-        const trace = this.options.enableTrace
-          ? await LocalTraceRecorder.start({
-              directory: this.options.traceDir,
-              sessionId: sessionKey,
-              model: this.options.model?.modelId || 'unknown',
-              channel: channelName,
-            })
-          : undefined;
-
-        try {
-          await runWithLogContext(
-            { traceId: trace?.traceId, sessionId: sessionKey, channel: channelName },
-            async () => {
-              await agentLoop(
-                this.options.model,
-                session.toolScope,
-                session.messages,
-                system,
-                {
-                  tracker: this.options.tracker,
-                  trace,
-                  tag: `[${sessionKey}]`,
-                  signal: ac.signal,
-                  sessionId: sessionKey,
-                  silent: this.options.silent,
-                  timestamps: session.timestamps,
-                  contextGuard: session.contextGuard,
-                  onCompaction: ({ summary, keptMessages }) => {
-                    session.store?.appendCompaction(summary, keptMessages);
-                    persistedCursor = keptMessages.length;
-                  },
-                },
-              );
-            },
-          );
-          await trace?.finish('completed');
-        } catch (err) {
-          await trace?.finish('failed', err);
-          throw err;
-        } finally {
-          if (session.activeAbort === ac) {
-            session.activeAbort = undefined;
-          }
-        }
-
-        const newMessages = session.messages.slice(persistedCursor);
-        session.store?.appendAll(newMessages);
-
-        const lastMsg = session.messages[session.messages.length - 1];
-        let replyText = '';
-        if (lastMsg && lastMsg.role === 'assistant') {
-          const content = lastMsg.content;
-          if (typeof content === 'string') {
-            replyText = content;
-          } else if (Array.isArray(content)) {
-            replyText = content
-              .filter((c: any) => c.type === 'text')
-              .map((c: any) => c.text)
-              .join('');
-          }
-        }
-
-        if (replyText) {
-          const channel = this.channels.get(channelName);
-          if (channel) {
-            const outgoing: OutgoingMessage = {
-              channelId: msg.channelId,
-              recipientId: msg.senderId,
-              text: replyText,
-            };
-            await channel.send(outgoing);
-            if (!this.options.silent) {
-              console.log(`  [${channelName}] → ${replyText.slice(0, 80)}${replyText.length > 80 ? '...' : ''}`);
-            }
-          }
-        }
-      });
-      return true;
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      console.error(`  [${channelName}] 会话 ${sessionKey} 处理失败: ${errMsg}`);
+    if (result.status === 'failed' || result.status === 'rejected' || result.status === 'rate_limited') {
+      console.error(`  [${channelName}] 会话 ${sessionKey} 处理失败: ${result.error || result.status}`);
       return false;
     }
+
+    if (result.replyText) {
+      const channel = this.channels.get(channelName);
+      if (channel) {
+        const outgoing: OutgoingMessage = {
+          channelId: msg.channelId,
+          recipientId: msg.senderId,
+          text: result.replyText,
+        };
+        await channel.send(outgoing);
+        if (!this.options.silent) {
+          console.log(
+            `  [${channelName}] → ${result.replyText.slice(0, 80)}${result.replyText.length > 80 ? '...' : ''}`,
+          );
+        }
+      }
+    }
+
+    return true;
   }
 
   list(): Array<{ name: string; description: string }> {

@@ -5,6 +5,7 @@ import type { SpawnRequest } from './types.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import type { LocalTraceRecorder } from '../trace/recorder.js';
 import { agentLoop } from '../agent/loop.js';
+import { extractLastAssistantText } from '../runtime/turn-runner.js';
 
 export interface SystemPromptBuildContext {
   scope: ToolScope;
@@ -41,22 +42,6 @@ const RESET = '\x1b[0m';
 function agentTag(index: number, runId: string): string {
   const color = AGENT_COLORS[index % AGENT_COLORS.length];
   return `${color}[Agent-${index + 1}:${runId}]${RESET}`;
-}
-
-function extractLastAssistantText(messages: ModelMessage[]): string | null {
-  const lastAssistant = [...messages].reverse().find(m => m.role === 'assistant');
-  if (!lastAssistant) return null;
-  if (typeof lastAssistant.content === 'string') {
-    return lastAssistant.content || null;
-  }
-  if (Array.isArray(lastAssistant.content)) {
-    const text = lastAssistant.content
-      .filter((p: any) => p.type === 'text')
-      .map((p: any) => p.text)
-      .join('');
-    return text || null;
-  }
-  return null;
 }
 
 export async function spawnAgent(

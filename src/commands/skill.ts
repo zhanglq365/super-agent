@@ -80,7 +80,13 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
         args ? `请按 ${name} 技能规范处理以下任务：${args}` : `请按 ${name} 技能规范开始执行。`,
       ].filter(Boolean);
 
-      const userMsg: ModelMessage = { role: 'user', content: segments.join('\n\n') };
+      const promptText = segments.join('\n\n');
+      if (ctx.runTurn) {
+        void ctx.runTurn(promptText).finally(() => ctx.ask());
+        return 'async';
+      }
+
+      const userMsg: ModelMessage = { role: 'user', content: promptText };
       ctx.messages.push(userMsg);
       ctx.timestamps.set(ctx.messages.length - 1, Date.now());
       ctx.sessionStore.append(userMsg);

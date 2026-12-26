@@ -1,21 +1,15 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve, type ServerType } from '@hono/node-server';
-import type { ModelMessage } from 'ai';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { SystemPromptBuildContext } from '../agents/spawn.js';
 import type { Role } from '../security/roles.js';
 import type { ApprovalDecision, ApprovalResponse } from '../security/approval.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import { SessionManager } from '../session/manager.js';
-import { agentLoop } from '../agent/loop.js';
-import { LocalTraceRecorder } from '../trace/recorder.js';
-import { logger, runWithLogContext } from '../observability/logger.js';
-import {
-  checkInputGuardrail,
-  redactSensitiveOutput,
-  type FinOpsGuard,
-} from '../security/guardrails.js';
+import { logger } from '../observability/logger.js';
+import type { FinOpsGuard } from '../security/guardrails.js';
+import { createTurnRunner, type TurnRunner } from '../runtime/turn-runner.js';
 
 export interface ReadyCheckResult {
   ready: boolean;
@@ -31,6 +25,8 @@ export interface AgentApiServerOptions {
   registry: ToolRegistry;
   buildSystem: (ctx?: SystemPromptBuildContext) => string;
   sessionManager?: SessionManager;
+  /** 可选统一 TurnRunner（未传时内部基于上述依赖自动构建） */
+  turnRunner?: TurnRunner;
   tracker?: UsageTracker;
   /** 可选 AI FinOps 限流与日度成本配额守卫 */
   finOpsGuard?: FinOpsGuard;
@@ -87,7 +83,7 @@ function generateId(prefix: string): string {
 }
 
 /**
- * 构建生产级 Agent HTTP + SSE 服务网关（基于 Hono）：
+ * 构建生产级 Agent HTTP + SSE 服务网关（薄 Adapter，核心执行委托给 TurnRunner）：
  * - GET  /healthz                       存活探针
  * - GET  /readyz                        就绪探针
  * - POST /api/v1/sessions/:id/runs      SSE 流式执行接口（输出结构化事件流）
@@ -108,12 +104,31 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
   };
 
   const sessionManager =
+    options.turnRunner?.sessionManager ??
     options.sessionManager ??
     new SessionManager({
       registry: options.registry,
       baseDir: options.baseDir ?? '.',
       defaultRole: options.defaultRole,
       persist: options.persistSessions ?? true,
+    });
+
+  const turnRunner =
+    options.turnRunner ??
+    createTurnRunner({
+      model: options.model,
+      fallbackModel: options.fallbackModel,
+      summaryModel: options.summaryModel,
+      registry: options.registry,
+      sessionManager,
+      buildSystem: options.buildSystem,
+      tracker: options.tracker,
+      finOpsGuard: options.finOpsGuard,
+      maxInputChars: options.maxInputChars,
+      redactOutput: options.redactOutput,
+      traceDir: options.traceDir,
+      enableTrace: true,
+      defaultApprovalTimeoutMs: options.approvalTimeoutMs,
     });
 
   // ── 1. 健康与就绪探针（免认证，供 K8s / Docker / 负载均衡探测） ─────────
@@ -188,27 +203,11 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
       return c.json({ error: 'Field "input" must be a non-empty string' }, 400);
     }
 
-    // 入站护栏校验（长度限制 + 注入告警）
-    const inputCheck = checkInputGuardrail(inputText, {
-      maxInputChars: options.maxInputChars,
-    });
-    if (!inputCheck.allowed) {
-      return c.json({ error: inputCheck.reason }, 400);
+    // 统一经由 TurnRunner 做入站护栏与 FinOps 限流校验
+    const preflight = turnRunner.checkPreflight(sessionId, inputText);
+    if (!preflight.allowed) {
+      return c.json({ error: preflight.reason }, preflight.httpStatus ?? 400);
     }
-    if (inputCheck.warnings.length > 0) {
-      logger.warn('guardrail.input_warning', { sessionId, warnings: inputCheck.warnings });
-    }
-
-    // AI FinOps 限流与日度预算检查
-    const finOpsDecision = options.finOpsGuard?.checkAndConsumeRequest(sessionId);
-    if (finOpsDecision && !finOpsDecision.allowed) {
-      logger.warn('finops.quota_rejected', { sessionId, reason: finOpsDecision.reason });
-      return c.json({ error: finOpsDecision.reason }, 429);
-    }
-    const runModel =
-      finOpsDecision?.degradeToFallback && options.fallbackModel
-        ? options.fallbackModel
-        : options.model;
 
     const runId = generateId('run');
     const ac = new AbortController();
@@ -237,189 +236,117 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
       };
 
       try {
-        await sessionManager.runExclusive(sessionId, async (session) => {
-          if (body.role) {
-            session.toolScope.setRole(body.role);
-          }
+        const result = await turnRunner.runTurn({
+          sessionId,
+          input: inputText,
+          channel: 'http',
+          runId,
+          role: body.role,
+          maxSteps: body.maxSteps,
+          signal: ac.signal,
+          silent: true,
+          enableTrace: true,
+          redactOutput: options.redactOutput ?? true,
+          preflight,
+          approvalTimeoutMs: options.approvalTimeoutMs ?? 60_000,
+          onStart: async ({ traceId }) => {
+            logger.info('run.started', { inputLength: inputText.length });
+            await emit('run.started', { traceId });
+          },
+          createApprovalProvider: ({ trace }) => async (req, signal) => {
+            const approvalId = generateId('appr');
+            const apprSpan = await trace?.startSpan({
+              name: `approve:${req.toolName}`,
+              kind: 'approval',
+              attributes: { approvalId, reason: req.reason },
+            });
+            // 关键时序：先登记 pendingApproval，再向 SSE 推送 approval.required，
+            // 防止客户端收到事件后毫秒级回调 /approve 时遭遇竞态 404。
+            const decisionPromise = new Promise<ApprovalResponse>((resolve) => {
+              const onAbort = () => {
+                if (runRecord.pendingApproval?.approvalId === approvalId) {
+                  runRecord.pendingApproval = undefined;
+                }
+                resolve({ decision: 'deny', reason: '审批已超时或任务已取消' });
+              };
+              signal?.addEventListener('abort', onAbort, { once: true });
 
-          const trace = await LocalTraceRecorder.start({
-            directory: options.traceDir,
-            sessionId,
-            model: options.model?.modelId || 'unknown',
-            channel: 'http',
-          });
-
-          await runWithLogContext(
-            { traceId: trace.traceId, runId, sessionId, channel: 'http' },
-            async () => {
-              logger.info('run.started', { inputLength: inputText.length });
-              await emit('run.started', { traceId: trace.traceId });
-
-              const userMsg: ModelMessage = { role: 'user', content: inputText };
-              session.messages.push(userMsg);
-              session.timestamps.set(session.messages.length - 1, Date.now());
-              session.store?.append(userMsg);
-
-              const system = options.buildSystem({
-                scope: session.toolScope,
-                sessionId,
-                messageCount: session.messages.length,
-              });
-
-              let persistedCursor = session.messages.length;
-              session.activeAbort = ac;
-
-              // 为本次 HTTP Run 挂载基于 SSE 通知 + /approve 唤醒的异步 HITL 审批器
-              const prevApprover = session.toolScope.getApprovalProvider();
-              session.toolScope.setApprovalProvider(
-                async (req, signal) => {
-                  const approvalId = generateId('appr');
-                  const apprSpan = await trace.startSpan({
-                    name: `approve:${req.toolName}`,
-                    kind: 'approval',
-                    attributes: { approvalId, reason: req.reason },
-                  });
-                  // 关键时序：先登记 pendingApproval，再向 SSE 推送 approval.required，
-                  // 防止客户端收到事件后毫秒级回调 /approve 时遭遇竞态 404。
-                  const decisionPromise = new Promise<ApprovalResponse>((resolve) => {
-                    const onAbort = () => {
-                      if (runRecord.pendingApproval?.approvalId === approvalId) {
-                        runRecord.pendingApproval = undefined;
-                      }
-                      resolve({ decision: 'deny', reason: '审批已超时或任务已取消' });
-                    };
-                    signal?.addEventListener('abort', onAbort, { once: true });
-
-                    runRecord.pendingApproval = {
-                      approvalId,
-                      toolName: req.toolName,
-                      resolve: (res) => {
-                        signal?.removeEventListener('abort', onAbort);
-                        resolve(res);
-                      },
-                    };
-                  });
-
-                  await emit('approval.required', {
-                    approvalId,
-                    toolName: req.toolName,
-                    reason: req.reason,
-                    input: req.input,
-                  });
-
-                  const decision = await decisionPromise;
-
-                  await apprSpan.end({
-                    status: decision.decision === 'deny' ? 'cancelled' : 'completed',
-                    attributes: { decision: decision.decision },
-                  });
-                  return decision;
+              runRecord.pendingApproval = {
+                approvalId,
+                toolName: req.toolName,
+                resolve: (res) => {
+                  signal?.removeEventListener('abort', onAbort);
+                  resolve(res);
                 },
-                options.approvalTimeoutMs ?? 60_000,
-              );
+              };
+            });
 
-              let stopReason: string = 'completed';
-              const shouldRedact = options.redactOutput ?? true;
-              try {
-                await agentLoop(
-                  runModel,
-                  session.toolScope,
-                  session.messages,
-                  system,
-                  {
-                    tracker: options.tracker,
-                    fallbackModel: options.fallbackModel,
-                    summaryModel: options.summaryModel,
-                    trace,
-                    maxSteps: body.maxSteps,
-                    signal: ac.signal,
-                    sessionId,
-                    silent: true,
-                    timestamps: session.timestamps,
-                    contextGuard: session.contextGuard,
-                    onCompaction: ({ summary, keptMessages }) => {
-                      session.store?.appendCompaction(summary, keptMessages);
-                      persistedCursor = keptMessages.length;
-                    },
-                    onEvent: (ev) => {
-                      if (ev.type === 'step-start') {
-                        void emit('step.started', { step: ev.step, maxSteps: ev.maxSteps });
-                      } else if (ev.type === 'text-delta') {
-                        const safeText = shouldRedact ? redactSensitiveOutput(ev.text) : ev.text;
-                        void emit('text.delta', { text: safeText });
-                      } else if (ev.type === 'tool-call') {
-                        void emit('tool.called', {
-                          toolCallId: ev.toolCallId,
-                          toolName: ev.toolName,
-                          input: ev.input,
-                        });
-                      } else if (ev.type === 'tool-result') {
-                        const safeOutput =
-                          shouldRedact && typeof ev.output === 'string'
-                            ? redactSensitiveOutput(ev.output)
-                            : ev.output;
-                        void emit('tool.completed', {
-                          toolCallId: ev.toolCallId,
-                          toolName: ev.toolName,
-                          output: safeOutput,
-                        });
-                      } else if (ev.type === 'context-compacted') {
-                        void emit('context.compacted', { report: ev.report });
-                      } else if (ev.type === 'model-fallback') {
-                        void emit('model.fallback', {
-                          fromModel: ev.fromModel,
-                          toModel: ev.toModel,
-                          reason: ev.reason,
-                        });
-                      } else if (ev.type === 'step-finish') {
-                        if (ev.cost) {
-                          options.finOpsGuard?.recordCost(sessionId, ev.cost);
-                        }
-                        void emit('step.finished', {
-                          step: ev.step,
-                          usage: ev.usage,
-                          cost: ev.cost,
-                        });
-                      } else if (ev.type === 'stopped') {
-                        stopReason = ev.reason;
-                      }
-                    },
-                  },
-                );
+            await emit('approval.required', {
+              approvalId,
+              toolName: req.toolName,
+              reason: req.reason,
+              input: req.input,
+            });
 
-                const newMessages = session.messages.slice(persistedCursor);
-                session.store?.appendAll(newMessages);
+            const decision = await decisionPromise;
 
-                const traceStatus =
-                  ac.signal.aborted || stopReason === 'aborted' ? 'cancelled' : 'completed';
-                await trace.finish(traceStatus);
-                logger.info('run.finished', { status: traceStatus, stopReason });
-
-                if (traceStatus === 'cancelled') {
-                  await emit('run.cancelled', { reason: stopReason, traceId: trace.traceId });
-                } else {
-                  await emit('run.completed', { reason: stopReason, traceId: trace.traceId });
-                }
-              } catch (err) {
-                const isAborted = ac.signal.aborted;
-                const msg = err instanceof Error ? err.message : String(err);
-                await trace.finish(isAborted ? 'cancelled' : 'failed', err);
-                logger.error('run.failed', { error: msg, aborted: isAborted });
-
-                if (isAborted) {
-                  await emit('run.cancelled', { reason: 'aborted', traceId: trace.traceId });
-                } else {
-                  await emit('run.failed', { error: msg, traceId: trace.traceId });
-                }
-              } finally {
-                session.toolScope.setApprovalProvider(prevApprover);
-                if (session.activeAbort === ac) {
-                  session.activeAbort = undefined;
-                }
-              }
-            },
-          );
+            await apprSpan?.end({
+              status: decision.decision === 'deny' ? 'cancelled' : 'completed',
+              attributes: { decision: decision.decision },
+            });
+            return decision;
+          },
+          onEvent: (ev) => {
+            if (ev.type === 'step-start') {
+              void emit('step.started', { step: ev.step, maxSteps: ev.maxSteps });
+            } else if (ev.type === 'text-delta') {
+              void emit('text.delta', { text: ev.text });
+            } else if (ev.type === 'tool-call') {
+              void emit('tool.called', {
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                input: ev.input,
+              });
+            } else if (ev.type === 'tool-result') {
+              void emit('tool.completed', {
+                toolCallId: ev.toolCallId,
+                toolName: ev.toolName,
+                output: ev.output,
+              });
+            } else if (ev.type === 'context-compacted') {
+              void emit('context.compacted', { report: ev.report });
+            } else if (ev.type === 'model-fallback') {
+              void emit('model.fallback', {
+                fromModel: ev.fromModel,
+                toModel: ev.toModel,
+                reason: ev.reason,
+              });
+            } else if (ev.type === 'step-finish') {
+              void emit('step.finished', {
+                step: ev.step,
+                usage: ev.usage,
+                cost: ev.cost,
+              });
+            }
+          },
         });
+
+        if (result.status === 'cancelled') {
+          logger.info('run.finished', { status: 'cancelled', stopReason: result.stopReason });
+          await emit('run.cancelled', {
+            reason: result.stopReason || 'aborted',
+            traceId: result.traceId,
+          });
+        } else if (result.status === 'failed') {
+          logger.error('run.failed', { error: result.error, aborted: false });
+          await emit('run.failed', { error: result.error, traceId: result.traceId });
+        } else {
+          logger.info('run.finished', { status: 'completed', stopReason: result.stopReason });
+          await emit('run.completed', {
+            reason: result.stopReason || 'completed',
+            traceId: result.traceId,
+          });
+        }
       } finally {
         activeRuns.delete(runId);
         notifyDrainIfIdle();

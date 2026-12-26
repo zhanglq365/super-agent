@@ -3,11 +3,55 @@ import fs from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import type { ToolDefinition, ToolExecutionContext } from './registry.js';
 import { resolveWorkspacePath } from '../security/sandbox.js';
+import { redactSensitiveOutput } from '../security/guardrails.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024; // 内存上限 2MB，防止子进程无限刷屏 OOM
 const SPILL_THRESHOLD_CHARS = 24_000;
+
+/** 仅透传子进程运行必需的基础环境变量，隔离宿主机 API Key / Secret */
+const SAFE_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'TZ',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'PWD',
+  'NODE_ENV',
+  'CI',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'SystemRoot',
+  'COMSPEC',
+  'PATHEXT',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+]);
+
+export function buildSanitizedEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraAllowedKeys: string[] = [],
+): NodeJS.ProcessEnv {
+  const allowed = new Set([...SAFE_ENV_KEYS, ...extraAllowedKeys]);
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const key of allowed) {
+    const val = baseEnv[key];
+    if (val !== undefined) {
+      sanitized[key] = val;
+    }
+  }
+  return sanitized;
+}
 
 function killProcessGroup(child: ChildProcess): void {
   if (!child.pid || child.killed) return;
@@ -107,7 +151,7 @@ export async function runBashAsync(options: RunBashOptions): Promise<string> {
       cwd: resolvedCwd,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: process.env,
+      env: buildSanitizedEnv(process.env),
     });
 
     const onAbort = () => {
@@ -158,7 +202,9 @@ export async function runBashAsync(options: RunBashOptions): Promise<string> {
       settled = true;
       cleanup();
 
-      const combined = [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n' : '');
+      const combined = redactSensitiveOutput(
+        [stdout, stderr].filter(Boolean).join(stdout && stderr ? '\n' : ''),
+      );
       const memNote = truncatedByMem ? '\n[输出超过 2MB 内存上限，后续内容已丢弃]' : '';
 
       if (aborted) {

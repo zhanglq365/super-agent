@@ -10,6 +10,7 @@ import { LocalTraceRecorder } from '../trace/recorder.js';
 import {
   checkInputGuardrail,
   redactSensitiveOutput,
+  StreamingRedactor,
   type FinOpsGuard,
 } from '../security/guardrails.js';
 import { logger, runWithLogContext } from '../observability/logger.js';
@@ -226,6 +227,14 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
             // 重置游标至 keptMessages.length 可避免结束时重复 append 同一批消息。
             let persistedCursor = session.messages.length;
             let stopReason = 'completed';
+            const streamRedactor = shouldRedact ? new StreamingRedactor() : undefined;
+            const flushRedactedText = () => {
+              if (!streamRedactor || !req.onEvent) return;
+              const remaining = streamRedactor.flush();
+              if (remaining) {
+                req.onEvent({ type: 'text-delta', text: remaining });
+              }
+            };
 
             try {
               await agentLoop(runModel, session.toolScope, session.messages, system, {
@@ -252,10 +261,14 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
                     stopReason = ev.reason;
                   }
                   if (!req.onEvent) return;
-                  if (shouldRedact && ev.type === 'text-delta') {
-                    req.onEvent({ ...ev, text: redactSensitiveOutput(ev.text) });
+                  if (streamRedactor && ev.type === 'text-delta') {
+                    const safeChunk = streamRedactor.push(ev.text);
+                    if (safeChunk) {
+                      req.onEvent({ ...ev, text: safeChunk });
+                    }
                     return;
                   }
+                  flushRedactedText();
                   if (shouldRedact && ev.type === 'tool-result' && typeof ev.output === 'string') {
                     req.onEvent({ ...ev, output: redactSensitiveOutput(ev.output) });
                     return;
@@ -263,6 +276,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
                   req.onEvent(ev);
                 },
               });
+              flushRedactedText();
 
               const newMessages = session.messages.slice(persistedCursor);
               session.store?.appendAll(newMessages);

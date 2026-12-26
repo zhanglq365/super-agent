@@ -2,13 +2,11 @@ import { jsonSchema } from 'ai';
 import type { IMCPClient } from './mcp-client.js';
 import type { HookPipeline } from '../security/hooks.js';
 import type { Role } from '../security/roles.js';
-import { canUseTool } from '../security/roles.js';
-import { classifyBashCommand } from '../security/bash-classifier.js';
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
-  requestApprovalWithTimeout,
   type ApprovalProvider,
 } from '../security/approval.js';
+import { ToolSecurityPolicy } from '../security/policy.js';
 
 import type { LocalTraceRecorder } from '../trace/recorder.js';
 
@@ -226,6 +224,7 @@ export class SessionToolScope implements ToolScope {
   }
 
   getActiveTools(): ToolDefinition[] {
+    const policy = this.catalog.getSecurityPolicy();
     return this.getAll().filter(tool => {
       if (tool.profile && !tool.profile.includes(this.activeProfile)) {
         return false;
@@ -233,7 +232,7 @@ export class SessionToolScope implements ToolScope {
       if (tool.shouldDefer && !this.discoveredTools.has(tool.name)) {
         return false;
       }
-      if (!canUseTool(this.currentRole, tool.name)) {
+      if (!policy.canUseTool(this.currentRole, tool.name)) {
         return false;
       }
       return true;
@@ -241,9 +240,10 @@ export class SessionToolScope implements ToolScope {
   }
 
   getDeferredToolSummary(): string {
+    const policy = this.catalog.getSecurityPolicy();
     const deferred = this.getAll().filter(tool => {
       if (tool.profile && !tool.profile.includes(this.activeProfile)) return false;
-      if (!canUseTool(this.currentRole, tool.name)) return false;
+      if (!policy.canUseTool(this.currentRole, tool.name)) return false;
       return tool.shouldDefer && !this.discoveredTools.has(tool.name);
     });
 
@@ -254,9 +254,10 @@ export class SessionToolScope implements ToolScope {
    * 返回当前角色与 Profile 下所有延迟工具的静态目录（不随 discoveredTools 动态删减，保证 System Prompt 前缀稳定）。
    */
   getCatalogDeferredSummary(): string {
+    const policy = this.catalog.getSecurityPolicy();
     const deferred = this.getAll().filter(tool => {
       if (tool.profile && !tool.profile.includes(this.activeProfile)) return false;
-      if (!canUseTool(this.currentRole, tool.name)) return false;
+      if (!policy.canUseTool(this.currentRole, tool.name)) return false;
       return Boolean(tool.shouldDefer);
     });
 
@@ -274,6 +275,7 @@ export class SessionToolScope implements ToolScope {
     const q = query.trim();
     if (!q) return [];
 
+    const policy = this.catalog.getSecurityPolicy();
     const matched = new Map<string, ToolDefinition>();
     const segments = q.includes(',')
       ? q.split(',').map(n => n.trim()).filter(Boolean)
@@ -283,7 +285,7 @@ export class SessionToolScope implements ToolScope {
       tool =>
         tool.name !== 'tool_search' &&
         (!tool.profile || tool.profile.includes(this.activeProfile)) &&
-        canUseTool(this.currentRole, tool.name),
+        policy.canUseTool(this.currentRole, tool.name),
     );
 
     for (const seg of segments) {
@@ -293,7 +295,7 @@ export class SessionToolScope implements ToolScope {
         exact &&
         exact.name !== 'tool_search' &&
         (!exact.profile || exact.profile.includes(this.activeProfile)) &&
-        canUseTool(this.currentRole, exact.name)
+        policy.canUseTool(this.currentRole, exact.name)
       ) {
         matched.set(exact.name, exact);
         this.discoveredTools.add(exact.name);
@@ -323,12 +325,13 @@ export class SessionToolScope implements ToolScope {
   }
 
   countTokenEstimate(): { active: number; deferred: number; total: number } {
+    const policy = this.catalog.getSecurityPolicy();
     let active = 0;
     let deferred = 0;
 
     for (const tool of this.getAll()) {
       if (tool.profile && !tool.profile.includes(this.activeProfile)) continue;
-      if (!canUseTool(this.currentRole, tool.name)) continue;
+      if (!policy.canUseTool(this.currentRole, tool.name)) continue;
 
       const schemaSize = JSON.stringify({
         name: tool.name,
@@ -392,7 +395,7 @@ export class SessionToolScope implements ToolScope {
     const activeTools = this.getActiveTools().filter(
       tool => !options.exclude?.has(tool.name),
     );
-    const hookPipeline = this.catalog.getHookPipeline();
+    const policy = this.catalog.getSecurityPolicy();
 
     for (const tool of activeTools) {
       const maxChars = tool.maxResultChars;
@@ -408,62 +411,21 @@ export class SessionToolScope implements ToolScope {
           if (options.signal?.aborted) {
             return '[已取消] 任务已中断，跳过工具执行';
           }
-          let approvalReason: string | undefined;
 
-          // 1. Bash 风险检测
-          if (toolName === 'bash' && input?.command) {
-            const risk = classifyBashCommand(input.command);
-            if (risk.level === 'dangerous') {
-              return `[拒绝执行] 检测到危险操作: ${risk.reason}\n命令: ${input.command}`;
-            }
-            if (risk.level === 'moderate') {
-              if (scope.approvalProvider) {
-                approvalReason = `中危 Shell 命令 (${risk.reason}): ${input.command}`;
-              } else {
-                console.log(`  [安全] ⚠ ${risk.reason}: ${input.command}`);
-              }
-            }
+          const preCheck = await policy.checkBeforeExecute({
+            toolName,
+            input,
+            role: scope.currentRole,
+            sessionId: options.sessionId ?? scope.sessionId,
+            signal: options.signal,
+            approvalProvider: scope.approvalProvider,
+            approvalTimeoutMs: scope.approvalTimeoutMs,
+            sessionApprovedTools: scope.sessionApprovedTools,
+          });
+          if (!preCheck.allowed) {
+            return preCheck.message;
           }
-
-          // 2. Pre Hook（支持 allow / block / modify / ask）
-          if (hookPipeline) {
-            const preResult = await hookPipeline.runPre(toolName, input);
-            if (preResult.action === 'block') {
-              return `[Hook 拦截] ${preResult.reason || '操作被阻止'}`;
-            }
-            if (preResult.modifiedInput !== undefined) {
-              input = preResult.modifiedInput;
-            }
-            if (preResult.action === 'ask') {
-              approvalReason = preResult.reason || `操作 ${toolName} 需要人工审批`;
-            }
-          }
-
-          // 3. HITL 人工审批（Fail-Closed：未配置审批器或超时/拒绝均阻止执行）
-          if (approvalReason && !scope.sessionApprovedTools.has(toolName)) {
-            if (!scope.approvalProvider) {
-              return `[审批拒绝] ${approvalReason}（当前会话未配置人工审批通道，按安全策略默认拒绝）`;
-            }
-            const approval = await requestApprovalWithTimeout(
-              scope.approvalProvider,
-              {
-                toolName,
-                input,
-                reason: approvalReason,
-                sessionId: options.sessionId ?? scope.sessionId,
-              },
-              {
-                timeoutMs: scope.approvalTimeoutMs,
-                signal: options.signal,
-              },
-            );
-            if (approval.decision === 'deny') {
-              return `[人工拒绝] 未获批准执行 ${toolName}（原因: ${approval.reason || approvalReason}）。请调整方案或向用户确认。`;
-            }
-            if (approval.decision === 'allow-session') {
-              scope.sessionApprovedTools.add(toolName);
-            }
-          }
+          const finalInput = preCheck.input;
 
           const toolSpan = options.trace
             ? await options.trace.startSpan({
@@ -492,17 +454,11 @@ export class SessionToolScope implements ToolScope {
               parentSpanId: toolSpan?.spanId ?? options.parentSpanId,
               scope,
             };
-            const raw = await executeFn(input, execCtx);
+            const raw = await executeFn(finalInput, execCtx);
             const text = typeof raw === 'string' ? raw : JSON.stringify(raw, null, 2);
             let output = truncateResult(text, maxChars);
 
-            // Post Hook
-            if (hookPipeline) {
-              const postResult = await hookPipeline.runPost(toolName, input, output);
-              if (postResult.modifiedOutput !== undefined) {
-                output = String(postResult.modifiedOutput);
-              }
-            }
+            output = await policy.applyAfterExecute(toolName, finalInput, output);
 
             await toolSpan?.end({ status: 'completed', attributes: { outputChars: output.length } });
             return output;
@@ -526,41 +482,58 @@ export class SessionToolScope implements ToolScope {
 }
 
 /**
- * 进程级工具目录（Catalog）：
- * 存储无状态的工具定义、MCP 连接池与 Hook 管线；
- * 多会话并发时通过 `createScope()` 派生彼此隔离的 `SessionToolScope`，
- * 同时保留默认 scope 委托以兼容单会话 CLI 与简单测试。
+ * 进程级无状态工具目录（Catalog）：
+ * 存储工具定义、MCP 连接池与统一安全策略（ToolSecurityPolicy）；
+ * 会话或子 Agent 统一通过 `createScope()` 派生彼此隔离的 `SessionToolScope`。
  */
-export class ToolRegistry implements ToolScope {
+export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();
   private mcpClients: Array<IMCPClient> = [];
-  private hookPipeline?: HookPipeline;
-  private readonly defaultScope: SessionToolScope;
+  private securityPolicy: ToolSecurityPolicy;
+  private defaultRole: Role = 'owner';
+  private defaultProfile = 'full';
+  private defaultWorkspaceRoot?: string;
+  private defaultApprovalProvider?: ApprovalProvider;
+  private defaultApprovalTimeoutMs: number = DEFAULT_APPROVAL_TIMEOUT_MS;
 
-  constructor() {
-    this.defaultScope = new SessionToolScope(this, { sessionId: 'default' });
+  constructor(securityPolicy?: ToolSecurityPolicy) {
+    this.securityPolicy = securityPolicy ?? new ToolSecurityPolicy();
   }
 
   createScope(init: SessionToolScopeInit = {}): SessionToolScope {
     return new SessionToolScope(this, {
-      role: init.role ?? this.defaultScope.getRole(),
-      profile: init.profile ?? this.defaultScope.getProfile(),
-      workspaceRoot: init.workspaceRoot ?? this.defaultScope.getWorkspaceRoot(),
-      approvalProvider: init.approvalProvider ?? this.defaultScope.getApprovalProvider(),
+      role: init.role ?? this.defaultRole,
+      profile: init.profile ?? this.defaultProfile,
+      workspaceRoot: init.workspaceRoot ?? this.defaultWorkspaceRoot,
+      approvalProvider: init.approvalProvider ?? this.defaultApprovalProvider,
+      approvalTimeoutMs: init.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs,
       ...init,
     });
   }
 
+  setDefaultRole(role: Role): void {
+    this.defaultRole = role;
+  }
+
+  getDefaultRole(): Role {
+    return this.defaultRole;
+  }
+
+  setDefaultProfile(profile: string): void {
+    this.defaultProfile = profile;
+  }
+
   setWorkspaceRoot(root: string): void {
-    this.defaultScope.setWorkspaceRoot(root);
+    this.defaultWorkspaceRoot = root;
   }
 
   getWorkspaceRoot(): string | undefined {
-    return this.defaultScope.getWorkspaceRoot();
+    return this.defaultWorkspaceRoot;
   }
 
   setApprovalProvider(provider: ApprovalProvider | undefined, timeoutMs?: number): void {
-    this.defaultScope.setApprovalProvider(provider, timeoutMs);
+    this.defaultApprovalProvider = provider;
+    if (timeoutMs !== undefined) this.defaultApprovalTimeoutMs = timeoutMs;
   }
 
   register(...tools: ToolDefinition[]): void {
@@ -570,7 +543,6 @@ export class ToolRegistry implements ToolScope {
   }
 
   unregister(name: string): boolean {
-    this.defaultScope.deleteDiscovered(name);
     return this.tools.delete(name);
   }
 
@@ -619,12 +591,20 @@ export class ToolRegistry implements ToolScope {
     this.mcpClients = [];
   }
 
-  setHookPipeline(pipeline: HookPipeline): void {
-    this.hookPipeline = pipeline;
+  setSecurityPolicy(policy: ToolSecurityPolicy): void {
+    this.securityPolicy = policy;
   }
 
-  getHookPipeline(): HookPipeline | undefined {
-    return this.hookPipeline;
+  getSecurityPolicy(): ToolSecurityPolicy {
+    return this.securityPolicy;
+  }
+
+  setHookPipeline(pipeline: HookPipeline): void {
+    this.securityPolicy.setHookPipeline(pipeline);
+  }
+
+  getHookPipeline(): HookPipeline {
+    return this.securityPolicy.getHookPipeline();
   }
 
   get(name: string): ToolDefinition | undefined {
@@ -633,68 +613,6 @@ export class ToolRegistry implements ToolScope {
 
   getAll(): ToolDefinition[] {
     return Array.from(this.tools.values());
-  }
-
-  // ── 默认 Scope 委托（兼容单会话与既有调用） ────────────────────────
-
-  getSessionId(): string | undefined {
-    return this.defaultScope.getSessionId();
-  }
-
-  getDepth(): number {
-    return this.defaultScope.getDepth();
-  }
-
-  setProfile(profile: string): void {
-    this.defaultScope.setProfile(profile);
-  }
-
-  getProfile(): string {
-    return this.defaultScope.getProfile();
-  }
-
-  setRole(role: Role): void {
-    this.defaultScope.setRole(role);
-  }
-
-  getRole(): Role {
-    return this.defaultScope.getRole();
-  }
-
-  markDiscovered(name: string): void {
-    this.defaultScope.markDiscovered(name);
-  }
-
-  getActiveTools(): ToolDefinition[] {
-    return this.defaultScope.getActiveTools();
-  }
-
-  getDeferredToolSummary(): string {
-    return this.defaultScope.getDeferredToolSummary();
-  }
-
-  getCatalogDeferredSummary(): string {
-    return this.defaultScope.getCatalogDeferredSummary();
-  }
-
-  searchTools(query: string, topK?: number): ToolDefinition[] {
-    return this.defaultScope.searchTools(query, topK);
-  }
-
-  countTokenEstimate(): { active: number; deferred: number; total: number } {
-    return this.defaultScope.countTokenEstimate();
-  }
-
-  createChildScope(options?: ChildScopeOptions): SessionToolScope {
-    return this.defaultScope.createChildScope(options);
-  }
-
-  toAISDKFormat(options?: Set<string> | ToolFormatOptions): Record<string, any> {
-    return this.defaultScope.toAISDKFormat(options);
-  }
-
-  toAISDKFormatUnlocked(exclude?: Set<string>): Record<string, any> {
-    return this.defaultScope.toAISDKFormatUnlocked(exclude);
   }
 }
 

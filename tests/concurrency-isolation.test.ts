@@ -38,7 +38,7 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
   it('5 个并发会话同时运行：死循环熔断、角色切换与 tool_search 解锁彼此完全零干扰', async () => {
     const catalog = new ToolRegistry();
     catalog.register(...allTools);
-    catalog.register(createToolSearchTool(catalog));
+    catalog.register(createToolSearchTool());
     await catalog.registerMCPServer('github', new MockMCPClient());
 
     const scopeLoop = catalog.createScope({ sessionId: 's1-loop', role: 'owner' });
@@ -123,7 +123,7 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
     assert.ok(scopeMcp.getActiveTools().some(t => t.name === 'mcp__github__list_issues'));
     assert.ok(!scopeNormal1.getActiveTools().some(t => t.name === 'mcp__github__list_issues'));
     assert.ok(!scopeNormal2.getActiveTools().some(t => t.name === 'mcp__github__list_issues'));
-    assert.ok(!catalog.getActiveTools().some(t => t.name === 'mcp__github__list_issues'));
+    assert.ok(!catalog.createScope().getActiveTools().some(t => t.name === 'mcp__github__list_issues'));
   });
 
   it('ChannelGateway 保证同用户并发消息严格 FIFO 串行、跨用户并行、messageId 幂等去重且重启可恢复', async () => {
@@ -323,7 +323,7 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
     catalog.register(
       createSpawnTool(agentRegistry, () => ({
         model,
-        registry: catalog,
+        registry: catalog.createScope(),
         agentRegistry,
         buildSystem: () => '主控系统提示',
         currentDepth: 0,

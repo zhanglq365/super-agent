@@ -86,7 +86,7 @@ describe('上下文生命周期闭环与 KV-Cache 稳定性测试 (Step 3)', () 
       skillLoader.load();
 
       const catalog = new ToolRegistry();
-      catalog.register(createToolSearchTool(catalog));
+      catalog.register(createToolSearchTool());
       await catalog.registerMCPServer('github', new MockMCPClient());
       const scope = catalog.createScope({ sessionId: 'prod-sess-42' });
 
@@ -345,7 +345,7 @@ describe('上下文生命周期闭环与 KV-Cache 稳定性测试 (Step 3)', () 
 
   it('tool_search 同时支持精确全名、短工具名、英文关键词与中文自然语言意图检索，并遵守角色隔离', async () => {
     const catalog = new ToolRegistry();
-    catalog.register(createToolSearchTool(catalog));
+    catalog.register(createToolSearchTool());
     await catalog.registerMCPServer('github', new MockMCPClient());
 
     const ownerScope = catalog.createScope({ role: 'owner' });

@@ -263,10 +263,11 @@ test('层级化 Trace Span 树：串联主 Agent → spawn_agent → Sub-Agent �
       { type: 'text', text: '子任务结果：北京晴' },
     ]);
 
+    const rootScope = registry.createScope();
     registry.register(
       createSpawnTool(agentRegistry, () => ({
         model,
-        registry,
+        registry: rootScope,
         agentRegistry,
         buildSystem: () => 'test',
         currentDepth: 0,
@@ -281,7 +282,7 @@ test('层级化 Trace Span 树：串联主 Agent → spawn_agent → Sub-Agent �
     });
 
     const messages: ModelMessage[] = [{ role: 'user', content: '派子任务查天气' }];
-    await agentLoop(model, registry, messages, 'test', {
+    await agentLoop(model, rootScope, messages, 'test', {
       trace,
       silent: true,
       contextGuard: false,

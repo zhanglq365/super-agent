@@ -159,7 +159,7 @@ test('高可用模型降级：主模型连续 503 重试耗尽后自动切换至
   const events: string[] = [];
   const messages: ModelMessage[] = [{ role: 'user', content: '你好' }];
 
-  await agentLoop(primaryModel, registry, messages, 'test', {
+  await agentLoop(primaryModel, registry.createScope(), messages, 'test', {
     fallbackModel,
     maxRetries: 1,
     silent: true,
@@ -335,7 +335,7 @@ test('P1-2 超时与取消加固：精准状态码判定、sleep 可取消、LLM
   const registry = new ToolRegistry();
   const msgs: ModelMessage[] = [{ role: 'user', content: 'hi' }];
 
-  await agentLoop(hangingPrimary, registry, msgs, 'sys', {
+  await agentLoop(hangingPrimary, registry.createScope(), msgs, 'sys', {
     fallbackModel: fallback,
     maxRetries: 0,
     stepTimeoutMs: 60,

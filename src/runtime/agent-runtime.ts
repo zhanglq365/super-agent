@@ -10,7 +10,7 @@ import {
   StdioMCPClient,
   type IMCPClient,
 } from '../tools/mcp-client.js';
-import { classifyBashCommand } from '../security/bash-classifier.js';
+import { ToolSecurityPolicy } from '../security/policy.js';
 import {
   coreRules,
   deferredTools,
@@ -152,6 +152,7 @@ export interface AgentRuntime {
   readonly pluginManager: PluginManager;
   readonly availablePlugins: Map<string, PluginDefinition>;
   readonly gateway: ChannelGateway;
+  readonly securityPolicy: ToolSecurityPolicy;
   readonly hookPipeline: HookPipeline;
   readonly cronService: CronService;
   readonly agentRegistry: SubAgentRegistry;
@@ -196,12 +197,19 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     softBudgetRatio: config.finops.softBudgetRatio,
   });
 
-  // ── Registry ────────────────────────────────
-  const registry = new ToolRegistry();
-  registry.setRole(config.security.defaultRole);
+  // ── Security Policy & Registry ──────────────
+  const securityPolicy = new ToolSecurityPolicy({
+    requireApproval: config.security.requireApproval,
+    auditLog: config.security.auditLog,
+    bashTimestamp: config.security.bashTimestamp,
+  });
+  const hookPipeline = securityPolicy.getHookPipeline();
+
+  const registry = new ToolRegistry(securityPolicy);
+  registry.setDefaultRole(config.security.defaultRole);
   registry.setWorkspaceRoot(config.security.workspaceRoot);
   registry.register(...allTools);
-  registry.register(createToolSearchTool(registry));
+  registry.register(createToolSearchTool());
 
   // ── RAG ─────────────────────────────────────
   const vectorStore = new SqliteVectorStore(dbPath, {
@@ -239,19 +247,22 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     .pipe('sessionContext', sessionContext());
 
   const makePromptCtx = (
-    scope: ToolScope = registry,
+    scope?: ToolScope,
     sessionId = config.session.id,
     sessionMessageCount = 0,
-  ): PromptContext => ({
-    toolCount: scope.getActiveTools().length,
-    deferredToolSummary: scope.getCatalogDeferredSummary(),
-    sessionMessageCount,
-    sessionId,
-  });
+  ): PromptContext => {
+    const targetScope = scope ?? registry.createScope({ sessionId });
+    return {
+      toolCount: targetScope.getActiveTools().length,
+      deferredToolSummary: targetScope.getCatalogDeferredSummary(),
+      sessionMessageCount,
+      sessionId,
+    };
+  };
 
   const buildSystem = (ctx?: SystemPromptBuildContext) =>
     builder.build(
-      makePromptCtx(ctx?.scope ?? registry, ctx?.sessionId ?? config.session.id, ctx?.messageCount ?? 0),
+      makePromptCtx(ctx?.scope, ctx?.sessionId ?? config.session.id, ctx?.messageCount ?? 0),
     );
 
   const tracker = new UsageTracker(config.usage.trackingFile);
@@ -311,62 +322,6 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     ['supabase', supabasePlugin],
   ]);
 
-  // ── Security: Hook Pipeline ─────────────────
-  const hookPipeline = new HookPipeline();
-
-  if (config.security.requireApproval) {
-    hookPipeline.registerPre('hitl-policy', (toolName, input) => {
-      if (toolName === 'bash' && typeof (input as any)?.command === 'string') {
-        const risk = classifyBashCommand((input as any).command);
-        if (risk.level === 'moderate') {
-          return {
-            action: 'ask',
-            reason: `中危 Shell 命令 (${risk.reason}): ${(input as any).command}`,
-          };
-        }
-      }
-      if (toolName === 'write_file' || toolName === 'edit_file') {
-        const target = String((input as any)?.path || '');
-        if (
-          /(^|\/)(package\.json|tsconfig\.json|super-agent\.config\.json|Dockerfile|docker-compose\.ya?ml)$/i.test(
-            target,
-          )
-        ) {
-          return {
-            action: 'ask',
-            reason: `修改关键工程配置文件: ${target}`,
-          };
-        }
-      }
-      return { action: 'allow' };
-    });
-  }
-
-  if (config.security.auditLog) {
-    hookPipeline.registerPre('audit-log', (toolName, input) => {
-      if (toolName === 'write_file' || toolName === 'edit_file') {
-        const path = (input as any)?.path || 'unknown';
-        console.log(`  [audit] 文件写入操作: ${toolName} → ${path}`);
-      }
-      return { action: 'allow' };
-    });
-  }
-
-  if (config.security.bashTimestamp) {
-    hookPipeline.registerPost('bash-timestamp', (toolName, _input, output) => {
-      if (toolName === 'bash') {
-        const timestamp = new Date().toISOString();
-        return {
-          action: 'modify',
-          modifiedOutput: `[${timestamp}]\n${output}`,
-        };
-      }
-      return { action: 'allow' };
-    });
-  }
-
-  registry.setHookPipeline(hookPipeline);
-
   // ── Cron Service ────────────────────────────
   const cronService = new CronService(config.cron.dataDir);
   if (config.cron.enabled) {
@@ -382,7 +337,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
 
   const getSpawnCtx = (): SpawnContext => ({
     model,
-    registry,
+    registry: registry.createScope(),
     agentRegistry,
     tracker,
     buildSystem,
@@ -583,6 +538,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     pluginManager,
     availablePlugins,
     gateway,
+    securityPolicy,
     hookPipeline,
     cronService,
     agentRegistry,

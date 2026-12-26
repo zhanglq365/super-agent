@@ -61,7 +61,7 @@ export async function startAgent(
     ...createSkillCommands(runtime.skillLoader, runtime.activeSkills),
     ...createPluginCommands(runtime.pluginManager, runtime.availablePlugins),
     ...createChannelCommands(runtime.gateway),
-    ...createSecurityCommands(runtime.registry, runtime.hookPipeline),
+    ...createSecurityCommands(cliSession.toolScope, runtime.hookPipeline),
     ...createCronCommands(runtime.cronService),
     ...createAgentCommands(runtime.agentRegistry),
   ]);

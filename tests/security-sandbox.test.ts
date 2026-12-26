@@ -15,6 +15,7 @@ import { runBashAsync, buildSanitizedEnv } from '../src/tools/shell-tools.js';
 import { classifyBashCommand } from '../src/security/bash-classifier.js';
 import { StreamingRedactor } from '../src/security/guardrails.js';
 import { ToolRegistry } from '../src/tools/registry.js';
+import { ToolSecurityPolicy } from '../src/security/policy.js';
 import { HookPipeline } from '../src/security/hooks.js';
 import { StdioMCPClient } from '../src/tools/mcp-client.js';
 import { SuperAgentConfigSchema } from '../src/config/schema.js';
@@ -95,7 +96,7 @@ test('工作区路径沙箱：拦截路径穿越、软链接逃逸与敏感凭�
       const registry = new ToolRegistry();
       registry.setWorkspaceRoot(root);
       registry.register(readFileTool, writeFileTool);
-      const aiTools = registry.toAISDKFormat();
+      const aiTools = registry.createScope().toAISDKFormat();
 
       const bigLines = Array.from({ length: 120 }, (_, i) => `line-${i + 1}: ${'x'.repeat(20)}`).join('\n');
       const writeRes = await aiTools.write_file.execute({ path: 'nested/big.txt', content: bigLines });
@@ -367,4 +368,58 @@ test('P0-2 Bash 环境变量隔离、命令分类器加固与流式分片出站�
     assert.doesNotMatch(emitted, /sk-123456/);
     assert.doesNotMatch(emitted, /uvwxyz/);
   });
+});
+
+test('ToolSecurityPolicy 统一裁决 RBAC、Bash 风险、关键配置文件 HITL 与 Post Hook', async () => {
+  const policy = new ToolSecurityPolicy({
+    requireApproval: true,
+    bashTimestamp: true,
+  });
+
+  // 1. RBAC 兜底拦截（即使绕过工具过滤直接调用）
+  const rbacRes = await policy.checkBeforeExecute({
+    toolName: 'bash',
+    input: { command: 'echo hi' },
+    role: 'guest',
+  });
+  assert.equal(rbacRes.allowed, false);
+  if (!rbacRes.allowed) assert.match(rbacRes.message, /权限拒绝/);
+
+  // 2. 关键配置文件修改在无审批器时 Fail-Closed 拒绝
+  const cfgDenied = await policy.checkBeforeExecute({
+    toolName: 'write_file',
+    input: { path: 'package.json', content: '{}' },
+    role: 'owner',
+  });
+  assert.equal(cfgDenied.allowed, false);
+  if (!cfgDenied.allowed) assert.match(cfgDenied.message, /审批拒绝.*package\.json/);
+
+  // 3. 中危 bash 命令：单次审批，allow-session 命中后二次免批
+  let approvalCalls = 0;
+  const sessionApprovedTools = new Set<string>();
+  const provider = async () => {
+    approvalCalls++;
+    return { decision: 'allow-session' as const };
+  };
+  const firstMod = await policy.checkBeforeExecute({
+    toolName: 'bash',
+    input: { command: 'node -e "console.log(1)"' },
+    role: 'owner',
+    approvalProvider: provider,
+    sessionApprovedTools,
+  });
+  const secondMod = await policy.checkBeforeExecute({
+    toolName: 'bash',
+    input: { command: 'node -e "console.log(2)"' },
+    role: 'owner',
+    approvalProvider: provider,
+    sessionApprovedTools,
+  });
+  assert.equal(firstMod.allowed, true);
+  assert.equal(secondMod.allowed, true);
+  assert.equal(approvalCalls, 1);
+
+  // 4. bashTimestamp Post Hook 自动附加时间戳
+  const stamped = await policy.applyAfterExecute('bash', { command: 'pwd' }, '/app');
+  assert.match(stamped, /^\[\d{4}-\d{2}-\d{2}T.+\]\n\/app$/);
 });

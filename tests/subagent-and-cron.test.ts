@@ -70,10 +70,11 @@ describe('Sub-Agent 派发与 Cron 调度链路测试', () => {
       { type: 'text', text: '两地天气均已查明。' },
     ]);
 
+    const rootScope = registry.createScope();
     registry.register(
       createSpawnTool(agentRegistry, () => ({
         model,
-        registry,
+        registry: rootScope,
         agentRegistry,
         buildSystem: () => '你是主控 Agent',
         currentDepth: 0,
@@ -81,7 +82,7 @@ describe('Sub-Agent 派发与 Cron 调度链路测试', () => {
     );
 
     const messages: ModelMessage[] = [{ role: 'user', content: '同时派两个子 Agent 查北京和深圳天气' }];
-    await agentLoop(model, registry, messages, '你是主控 Agent', undefined, 'parent', 5);
+    await agentLoop(model, rootScope, messages, '你是主控 Agent', undefined, 'parent', 5);
 
     const allRuns = agentRegistry.getAllRuns();
     assert.equal(allRuns.length, 2);

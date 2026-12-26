@@ -107,14 +107,14 @@ describe('会话持久化、配置校验与权限 Hook 管线测试', () => {
     registry.register(...allTools);
 
     // guest 角色不应暴露 bash / write_file / edit_file
-    registry.setRole('guest');
-    const guestToolNames = registry.getActiveTools().map((t) => t.name);
+    const guestScope = registry.createScope({ role: 'guest' });
+    const guestToolNames = guestScope.getActiveTools().map((t) => t.name);
     assert.ok(!guestToolNames.includes('bash'));
     assert.ok(!guestToolNames.includes('write_file'));
     assert.ok(guestToolNames.includes('get_weather'));
 
     // owner 角色下 bash 危险命令必须被确定性拒绝
-    registry.setRole('owner');
+    const ownerScope = registry.createScope({ role: 'owner' });
     const hooks = new HookPipeline();
     hooks.registerPre('block-shenzhen', (toolName, input: any) => {
       if (toolName === 'get_weather' && input?.city === '深圳') {
@@ -130,7 +130,7 @@ describe('会话持久化、配置校验与权限 Hook 管线测试', () => {
     });
     registry.setHookPipeline(hooks);
 
-    const sdkTools = registry.toAISDKFormat();
+    const sdkTools = ownerScope.toAISDKFormat();
     const bashResult = await sdkTools.bash.execute({ command: 'rm -rf /tmp/something' });
     assert.match(bashResult, /\[拒绝执行\] 检测到危险操作/);
 

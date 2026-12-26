@@ -46,7 +46,7 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
         model: 'mock-model',
       });
 
-      await agentLoop(model, registry, messages, '你是测试助手', tracker, 'test', 5, undefined, trace);
+      await agentLoop(model, registry.createScope(), messages, '你是测试助手', tracker, 'test', 5, undefined, trace);
       await trace.finish('completed');
 
       assert.equal(model.doStreamCalls.length, 2);
@@ -79,7 +79,7 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
     ]);
 
     const messages: ModelMessage[] = [{ role: 'user', content: '你好' }];
-    await agentLoop(model, registry, messages, '你是测试助手', undefined, 'retry-test');
+    await agentLoop(model, registry.createScope(), messages, '你是测试助手', undefined, 'retry-test');
 
     assert.equal(model.doStreamCalls.length, 2);
     assert.equal(messages.length, 2);
@@ -97,7 +97,7 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
     const model = createScriptedModel(repeatedSteps);
 
     const messages: ModelMessage[] = [{ role: 'user', content: '一直查上海天气' }];
-    await agentLoop(model, registry, messages, '你是测试助手', undefined, 'loop-test', 15);
+    await agentLoop(model, registry.createScope(), messages, '你是测试助手', undefined, 'loop-test', 15);
 
     assert.ok(model.doStreamCalls.length < 10, `应在耗尽剧本前触发熔断，实际调用 ${model.doStreamCalls.length} 次`);
     const hasWarningReminder = messages.some(
@@ -116,13 +116,14 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
     // 构造超过 512 tokens (~1800 chars) 的静态 System Prompt 以触发 MockModel 的前缀缓存
     const longStaticSystem = '你是生产级 Super Agent。\n' + '静态行为准则与安全规范条目。'.repeat(150);
 
+    const scope = registry.createScope();
     const turn1: ModelMessage[] = [{ role: 'user', content: '你好' }];
-    await agentLoop(mockModel, registry, turn1, longStaticSystem, tracker, 'mock-1');
+    await agentLoop(mockModel, scope, turn1, longStaticSystem, tracker, 'mock-1');
     assert.ok(tracker.totals().cacheWriteTokens >= 512, '首轮应产生 cacheWriteTokens');
     assert.equal(tracker.totals().cacheReadTokens, 0);
 
     const turn2: ModelMessage[] = [...turn1, { role: 'user', content: '再聊一句' }];
-    await agentLoop(mockModel, registry, turn2, longStaticSystem, tracker, 'mock-2');
+    await agentLoop(mockModel, scope, turn2, longStaticSystem, tracker, 'mock-2');
     assert.ok(tracker.totals().cacheReadTokens >= 512, '相同静态前缀的第二轮应命中 cacheReadTokens');
   });
 

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
 import { createAgentApiServer } from '../src/server/api.js';
+import { FeishuChannel } from '../src/channels/feishu.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { allTools } from '../src/tools/index.js';
 import { createScriptedModel } from './helpers/scripted-model.js';
@@ -125,4 +126,84 @@ test('P0-1 防越权与入口加固：拒绝客户端 body.role 提权、拦截�
     await okRes.text();
     assert.equal(runtime.sessionManager.get('s1')?.toolScope.getRole(), 'guest');
   });
+});
+
+test('P0-4 飞书通道安全加固：默认关闭调试 Dashboard、Webhook 令牌鉴权与 stop() 释放 wsClient', async () => {
+  // 1. 默认不启用 Dashboard，且生产模式即使 enableDashboard=true 也强制关闭
+  const defaultCh = new FeishuChannel({ appId: '', appSecret: '', port: 0 });
+  await defaultCh.start();
+  assert.equal((defaultCh as any).httpServer, undefined);
+  await defaultCh.stop();
+
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    const prodCh = new FeishuChannel({
+      appId: '',
+      appSecret: '',
+      port: 0,
+      enableDashboard: true,
+    });
+    await prodCh.start();
+    assert.equal((prodCh as any).httpServer, undefined, '生产环境禁止启动调试 Dashboard');
+    await prodCh.stop();
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+  }
+
+  // 2. Webhook 令牌校验：无令牌或错误令牌返回 401，正确令牌才派发消息
+  const received: string[] = [];
+  const authedCh = new FeishuChannel({
+    appId: '',
+    appSecret: '',
+    port: 0,
+    enableDashboard: true,
+    webhookToken: 'feishu-verify-secret',
+  });
+  authedCh.onMessage((msg) => received.push(msg.text));
+  const app = await authedCh.buildDashboardApp();
+
+  const payload = {
+    header: { event_type: 'im.message.receive_v1' },
+    event: {
+      message: {
+        message_id: 'm1',
+        message_type: 'text',
+        content: JSON.stringify({ text: 'hello feishu' }),
+        chat_id: 'c1',
+      },
+      sender: { sender_id: { open_id: 'u1' } },
+    },
+  };
+
+  const unauthRes = await app.request('/webhook/feishu', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(unauthRes.status, 401);
+  assert.equal(received.length, 0);
+
+  const authedRes = await app.request('/webhook/feishu', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer feishu-verify-secret',
+    },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(authedRes.status, 200);
+  assert.deepEqual(received, ['hello feishu']);
+
+  // 3. stop() 必须关闭 wsClient 长连接
+  let wsClosed = false;
+  (authedCh as any).wsClient = {
+    close: async () => {
+      wsClosed = true;
+    },
+  };
+  await authedCh.stop();
+  assert.equal(wsClosed, true);
+  assert.equal((authedCh as any).wsClient, undefined);
 });

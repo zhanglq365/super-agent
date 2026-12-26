@@ -22,6 +22,10 @@ export const FeishuChannelConfigSchema = z.object({
   appId: z.string().default(''),
   appSecret: z.string().default(''),
   port: z.number().default(3000),
+  /** 是否启用本地调试 Dashboard（默认 false，生产环境始终禁止） */
+  enableDashboard: z.boolean().default(false),
+  /** 可选 Webhook 校验令牌（启用 Dashboard 调试 Webhook 时用于鉴权） */
+  webhookToken: z.string().default(''),
 });
 
 export const ChannelConfigSchema = z.object({

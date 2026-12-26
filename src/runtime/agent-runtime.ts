@@ -298,6 +298,8 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
       appId: config.channels.feishu.appId,
       appSecret: config.channels.feishu.appSecret,
       port: config.channels.feishu.port,
+      enableDashboard: config.channels.feishu.enableDashboard,
+      webhookToken: config.channels.feishu.webhookToken || undefined,
     });
     gateway.register(feishuChannel);
   }

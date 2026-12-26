@@ -1,9 +1,20 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { ChannelDefinition, IncomingMessage, OutgoingMessage } from './types.js';
 
-interface FeishuConfig {
+export interface FeishuConfig {
   appId: string;
   appSecret: string;
   port: number;
+  /** 是否启用本地调试 Dashboard 与模拟 Webhook（默认 false，生产环境强制关闭） */
+  enableDashboard?: boolean;
+  /** 可选 Webhook 校验令牌（配置后 /webhook/feishu 必须携带匹配令牌） */
+  webhookToken?: string;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const da = createHash('sha256').update(a).digest();
+  const db = createHash('sha256').update(b).digest();
+  return timingSafeEqual(da, db);
 }
 
 export class FeishuChannel implements ChannelDefinition {
@@ -25,12 +36,18 @@ export class FeishuChannel implements ChannelDefinition {
   }
 
   async start(): Promise<void> {
-    // 启动状态面板（不管有没有配飞书都起）
-    await this.startDashboard();
+    // 仅在非生产环境且显式开启 enableDashboard 时启动本地调试面板（绑定 127.0.0.1），
+    // 防止生产环境意外暴露无鉴权 /webhook/feishu 后门。
+    const allowDashboard =
+      Boolean(this.config.enableDashboard) && process.env.NODE_ENV !== 'production';
+    if (allowDashboard) {
+      await this.startDashboard();
+    } else if (this.config.enableDashboard && process.env.NODE_ENV === 'production') {
+      console.warn('    [feishu] 生产环境已强制禁用调试 Dashboard 与模拟 Webhook');
+    }
 
     if (!this.config.appId || !this.config.appSecret) {
-      console.log('    飞书未配置 APP_ID / APP_SECRET，仅启动 Dashboard');
-      console.log('    用页面上的「发送测试消息」或 curl 测试 Channel 流程');
+      console.log('    飞书未配置 APP_ID / APP_SECRET，跳过建立长连接');
       return;
     }
 
@@ -48,8 +65,13 @@ export class FeishuChannel implements ChannelDefinition {
       'im.message.receive_v1': (data) => {
         if (data.message.message_type !== 'text') return;
 
-        const content = JSON.parse(data.message.content);
-        let text = content.text || '';
+        let text = '';
+        try {
+          const content = JSON.parse(data.message.content);
+          text = content.text || '';
+        } catch {
+          return;
+        }
         // 去掉 @Bot 的 mention 标记
         if (data.message.mentions) {
           for (const m of data.message.mentions) {
@@ -81,7 +103,30 @@ export class FeishuChannel implements ChannelDefinition {
   }
 
   async stop(): Promise<void> {
-    if (this.httpServer) this.httpServer.close();
+    if (this.wsClient) {
+      const ws = this.wsClient;
+      this.wsClient = undefined;
+      try {
+        if (typeof ws.close === 'function') {
+          await ws.close({ force: true });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`    [feishu] 关闭 wsClient 失败: ${msg}`);
+      }
+    }
+
+    if (this.httpServer) {
+      const server = this.httpServer;
+      this.httpServer = undefined;
+      await new Promise<void>((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
   }
 
   async send(message: OutgoingMessage): Promise<void> {
@@ -105,21 +150,43 @@ export class FeishuChannel implements ChannelDefinition {
     }
   }
 
-  private async startDashboard(): Promise<void> {
+  /** 构建本地调试 Dashboard Hono App（供测试与本地开发复用） */
+  async buildDashboardApp() {
     const { Hono } = await import('hono');
-    const { serve } = await import('@hono/node-server');
-
     const app = new Hono();
+    const webhookToken = this.config.webhookToken?.trim();
 
-    // 模拟 webhook（Dashboard 测试用）
+    // 模拟 webhook（仅限本地调试 Dashboard 使用，配置 webhookToken 时强制鉴权）
     app.post('/webhook/feishu', async (c) => {
-      const body = await c.req.json() as any;
+      let body: any;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'Invalid JSON body' }, 400);
+      }
+
+      if (webhookToken) {
+        const authHeader = c.req.header('authorization') || '';
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+        const headerToken = typeof body?.header?.token === 'string' ? body.header.token : '';
+        const matched =
+          (bearer && constantTimeEqual(bearer, webhookToken)) ||
+          (headerToken && constantTimeEqual(headerToken, webhookToken));
+        if (!matched) {
+          return c.json({ error: 'Unauthorized webhook request' }, 401);
+        }
+      }
 
       if (body.header?.event_type === 'im.message.receive_v1') {
         const event = body.event;
-        if (event.message?.message_type === 'text') {
-          const content = JSON.parse(event.message.content);
-          const text = content.text?.replace(/@_user_\d+/g, '').trim();
+        if (event?.message?.message_type === 'text') {
+          let text = '';
+          try {
+            const content = JSON.parse(event.message.content);
+            text = content.text?.replace(/@_user_\d+/g, '').trim() || '';
+          } catch {
+            return c.json({ error: 'Invalid message content JSON' }, 400);
+          }
           if (text && this.messageHandler) {
             this.messageHandler({
               messageId: event.message.message_id,
@@ -154,7 +221,6 @@ export class FeishuChannel implements ChannelDefinition {
     .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; }
     .badge-ok { background: #065f46; color: #6ee7b7; }
     .badge-off { background: #78350f; color: #fcd34d; }
-    .endpoint { font-family: monospace; background: #334155; padding: 4px 8px; border-radius: 4px; font-size: 0.85rem; }
     ul { list-style: none; }
     li { margin-bottom: 0.5rem; }
     textarea { width: 100%; background: #334155; border: 1px solid #475569; color: #e2e8f0; border-radius: 6px; padding: 0.75rem; font-family: monospace; font-size: 0.85rem; resize: vertical; min-height: 60px; }
@@ -164,8 +230,8 @@ export class FeishuChannel implements ChannelDefinition {
   </style>
 </head>
 <body>
-  <h1>Super Agent v0.16</h1>
-  <p class="subtitle">Channel Dashboard</p>
+  <h1>Super Agent — Local Debug Dashboard</h1>
+  <p class="subtitle">仅绑定 127.0.0.1（开发调试专用）</p>
 
   <div class="card">
     <h2>Channel 状态</h2>
@@ -202,8 +268,7 @@ export class FeishuChannel implements ChannelDefinition {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
-        const data = await res.json();
-        result.textContent = 'OK — 查看终端输出';
+        result.textContent = res.ok ? 'OK — 查看终端输出' : ('失败: HTTP ' + res.status);
       } catch (e) {
         result.textContent = e.message;
       }
@@ -215,8 +280,18 @@ export class FeishuChannel implements ChannelDefinition {
     });
 
     app.get('/health', (c) => c.text('OK'));
+    return app;
+  }
 
-    this.httpServer = serve({ fetch: app.fetch, port: this.config.port });
-    console.log(`    Dashboard: http://localhost:${this.config.port}`);
+  private async startDashboard(): Promise<void> {
+    const { serve } = await import('@hono/node-server');
+    const app = await this.buildDashboardApp();
+
+    this.httpServer = serve({
+      fetch: app.fetch,
+      port: this.config.port,
+      hostname: '127.0.0.1',
+    });
+    console.log(`    Dashboard (仅本机): http://127.0.0.1:${this.config.port}`);
   }
 }

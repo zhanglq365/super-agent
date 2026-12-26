@@ -8,6 +8,7 @@ import { ContextGuard, type ContextGuardReport } from '../context/guard.js';
 
 const MAX_STEPS = 30;
 const MAX_RETRIES = 3;
+const DEFAULT_STEP_TIMEOUT_MS = 90_000;
 const TOKEN_BUDGET = 200000;
 
 export type AgentLoopEvent =
@@ -30,6 +31,8 @@ export interface AgentLoopOptions {
   summaryModel?: any;
   /** 单步最大重试次数（默认 3） */
   maxRetries?: number;
+  /** 单步 LLM 调用超时毫秒数（默认 90000；0 表示不限时） */
+  stepTimeoutMs?: number;
   tag?: string;
   maxSteps?: number;
   signal?: AbortSignal;
@@ -119,6 +122,7 @@ export async function agentLoop(
   const prefix = tag ? `  ${tag} ` : '';
   const stepLimit = opts.maxSteps ?? MAX_STEPS;
   const retryLimit = opts.maxRetries ?? MAX_RETRIES;
+  const stepTimeoutMs = opts.stepTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
   let activeModel = model;
 
   const log = (msg: string) => {
@@ -195,12 +199,26 @@ export async function agentLoop(
     let stepUsage: any;
 
     for (let attempt = 1; ; attempt++) {
+      let stepTimedOut = false;
+      let stepTimer: ReturnType<typeof setTimeout> | undefined;
+      const stepTimeoutAc = stepTimeoutMs > 0 ? new AbortController() : undefined;
+      if (stepTimeoutAc) {
+        stepTimer = setTimeout(() => {
+          stepTimedOut = true;
+          stepTimeoutAc.abort();
+        }, stepTimeoutMs);
+      }
+      const attemptSignal =
+        signal && stepTimeoutAc
+          ? AbortSignal.any([signal, stepTimeoutAc.signal])
+          : (stepTimeoutAc?.signal ?? signal);
+
       try {
         const result = streamText({
           model: activeModel,
           system,
           tools: scope.toAISDKFormat({
-            signal,
+            signal: attemptSignal,
             sessionId,
             trace,
             parentSpanId: stepSpan?.spanId ?? opts.parentSpanId,
@@ -208,7 +226,7 @@ export async function agentLoop(
           toolChoice: isSummaryStep ? 'none' : 'auto',
           messages,
           maxRetries: 0,
-          abortSignal: signal,
+          abortSignal: attemptSignal,
           providerOptions: { openai: { parallelToolCalls: true } },
           onError: () => {},
         });
@@ -282,15 +300,22 @@ export async function agentLoop(
 
         stepResponse = await result.response;
         stepUsage = await result.usage;
+        if (stepTimer) clearTimeout(stepTimer);
         break;
-      } catch (error) {
+      } catch (rawError) {
+        if (stepTimer) clearTimeout(stepTimer);
+        const error =
+          stepTimedOut && !signal?.aborted
+            ? new Error(`LLM step timeout after ${stepTimeoutMs}ms`)
+            : rawError;
+
         await trace?.recordAttemptError(step, attempt, error);
-        const retryable = !signal?.aborted && isRetryable(error as Error);
+        const retryable = !signal?.aborted && isRetryable(error);
         if (retryable && attempt <= retryLimit) {
           const delay = calculateDelay(attempt);
           onEvent?.({ type: 'retry', attempt, maxRetries: retryLimit, delayMs: delay, error });
           log(`  [重试] 第 ${attempt}/${retryLimit} 次，${delay}ms 后...`);
-          await sleep(delay);
+          await sleep(delay, signal);
           hasToolCall = false;
           fullText = '';
           shouldBreak = false;

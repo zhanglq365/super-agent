@@ -14,6 +14,9 @@ import {
   redactSensitiveOutput,
 } from '../src/security/guardrails.js';
 import { agentLoop } from '../src/agent/loop.js';
+import { isRetryable, sleep } from '../src/agent/retry.js';
+import { createDashScopeEmbedder } from '../src/rag/embedder.js';
+import { MockLanguageModelV3 } from 'ai/test';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { SessionManager } from '../src/session/manager.js';
 import { SubAgentRegistry } from '../src/agents/registry.js';
@@ -297,4 +300,62 @@ test('P1-1 长期运行内存有界性：SessionManager / FinOpsGuard / UsageTra
   assert.equal(subReg.get('r1'), undefined, '最早已完成的 r1 应被淘汰');
   assert.ok(subReg.get('r2'), '运行中的 r2 必须保留');
   assert.ok(subReg.get('r3'));
+});
+
+test('P1-2 超时与取消加固：精准状态码判定、sleep 可取消、LLM 单步超时自动降级与 Embedder 超时', async () => {
+  // 1. isRetryable 精准判断：不误判业务数字，正确识别 HTTP 状态码与 AbortError
+  assert.equal(isRetryable(new Error('processed 500 items successfully')), false);
+  assert.equal(isRetryable(new Error('HTTP 503 Service Unavailable')), true);
+  assert.equal(isRetryable(new Error('429 Too Many Requests')), true);
+  assert.equal(isRetryable(new Error('HTTP 400 Bad Request')), false);
+  assert.equal(isRetryable(new DOMException('Aborted', 'AbortError')), false);
+  assert.equal(isRetryable(new DOMException('Timed out', 'TimeoutError')), true);
+
+  // 2. sleep 支持 AbortSignal 秒级中断
+  const ac = new AbortController();
+  const t0 = Date.now();
+  setTimeout(() => ac.abort(), 30);
+  await assert.rejects(() => sleep(5000, ac.signal), (err: any) => err?.name === 'AbortError');
+  assert.ok(Date.now() - t0 < 500, 'sleep 应在取消后迅速退出而非干等 5s');
+
+  // 3. LLM 单步超时后自动切换至 fallbackModel 续跑成功
+  const hangingPrimary = new MockLanguageModelV3({
+    provider: 'hang-test',
+    modelId: 'hanging-primary',
+    doStream: async ({ abortSignal }) => {
+      await new Promise<never>((_resolve, reject) => {
+        abortSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+      throw new Error('unreachable');
+    },
+  });
+  const fallback = createScriptedModel([{ type: 'text', text: '超时降级成功' }], 'fast-fallback');
+  const registry = new ToolRegistry();
+  const msgs: ModelMessage[] = [{ role: 'user', content: 'hi' }];
+
+  await agentLoop(hangingPrimary, registry, msgs, 'sys', {
+    fallbackModel: fallback,
+    maxRetries: 0,
+    stepTimeoutMs: 60,
+    silent: true,
+    contextGuard: false,
+  });
+  assert.match(JSON.stringify(msgs[msgs.length - 1].content), /超时降级成功/);
+
+  // 4. DashScope Embedder 透传超时 signal
+  let receivedSignal: AbortSignal | undefined;
+  const embedFn = createDashScopeEmbedder('fake-key', {
+    timeoutMs: 2000,
+    maxRetries: 0,
+    fetchImpl: async (_url, init) => {
+      receivedSignal = init?.signal ?? undefined;
+      return new Response(JSON.stringify({ data: [{ embedding: [0.1, 0.2] }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+  const vecs = await embedFn(['hello']);
+  assert.equal(vecs.length, 1);
+  assert.ok(receivedSignal instanceof AbortSignal, 'Embedder fetch 必须携带超时 AbortSignal');
 });

@@ -2,6 +2,13 @@ import type { ToolDefinition, ToolExecutionContext } from './registry.js';
 import TurndownService from 'turndown';
 import { safeFetch } from '../security/sandbox.js';
 
+const SEARCH_TIMEOUT_MS = 15_000;
+
+function combineSignal(external?: AbortSignal, timeoutMs = SEARCH_TIMEOUT_MS): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return external ? AbortSignal.any([external, timeoutSignal]) : timeoutSignal;
+}
+
 // ── Tavily（自动挡）──────────────────────────────
 
 export const tavilySearchTool: ToolDefinition = {
@@ -18,20 +25,29 @@ export const tavilySearchTool: ToolDefinition = {
   isConcurrencySafe: true,
   isReadOnly: true,
   maxResultChars: 3000,
-  execute: async ({ query, max_results = 5 }: { query: string; max_results?: number }) => {
+  execute: async (
+    { query, max_results = 5 }: { query: string; max_results?: number },
+    ctx?: ToolExecutionContext,
+  ) => {
     const apiKey = process.env.TAVILY_API_KEY;
     if (!apiKey) return '[web_search] 未配置 TAVILY_API_KEY，请在 .env 中设置';
 
-    const res = await fetch('https://api.tavily.com/search', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        api_key: apiKey,
-        query,
-        max_results,
-        include_answer: true,
-      }),
-    });
+    let res: Response;
+    try {
+      res = await fetch('https://api.tavily.com/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: combineSignal(ctx?.signal),
+        body: JSON.stringify({
+          api_key: apiKey,
+          query,
+          max_results,
+          include_answer: true,
+        }),
+      });
+    } catch (err: any) {
+      return `[web_search] 请求异常: ${err?.message || String(err)}`;
+    }
 
     if (!res.ok) return `[web_search] 请求失败: HTTP ${res.status}`;
 
@@ -69,18 +85,27 @@ export const serperSearchTool: ToolDefinition = {
   isConcurrencySafe: true,
   isReadOnly: true,
   maxResultChars: 3000,
-  execute: async ({ query, max_results = 5 }: { query: string; max_results?: number }) => {
+  execute: async (
+    { query, max_results = 5 }: { query: string; max_results?: number },
+    ctx?: ToolExecutionContext,
+  ) => {
     const apiKey = process.env.SERPER_API_KEY;
     if (!apiKey) return '[web_search] 未配置 SERPER_API_KEY，请在 .env 中设置';
 
-    const res = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      headers: {
-        'X-API-KEY': apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ q: query, num: max_results }),
-    });
+    let res: Response;
+    try {
+      res = await fetch('https://google.serper.dev/search', {
+        method: 'POST',
+        headers: {
+          'X-API-KEY': apiKey,
+          'Content-Type': 'application/json',
+        },
+        signal: combineSignal(ctx?.signal),
+        body: JSON.stringify({ q: query, num: max_results }),
+      });
+    } catch (err: any) {
+      return `[web_search] 请求异常: ${err?.message || String(err)}`;
+    }
 
     if (!res.ok) return `[web_search] 请求失败: HTTP ${res.status}`;
 

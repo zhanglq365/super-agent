@@ -1,6 +1,7 @@
 const DIMS = 128;
 const DEFAULT_BATCH_SIZE = 10; // DashScope text-embedding-v3 单次请求最多 10 条文本
 const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_EMBED_TIMEOUT_MS = 15_000;
 const MAX_CACHE_ENTRIES = 5000;
 
 export type EmbeddingFn = (texts: string[]) => Promise<number[][]>;
@@ -11,6 +12,7 @@ export interface DashScopeEmbedderOptions {
   batchSize?: number;
   maxRetries?: number;
   baseDelayMs?: number;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -26,8 +28,9 @@ export interface EmbedOptions {
 }
 
 function isRetryableEmbedError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'TimeoutError') return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504)\b|ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg);
+  return /\b(429|500|502|503|504)\b|ECONNRESET|ETIMEDOUT|timeout|fetch failed|network/i.test(msg);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -58,6 +61,7 @@ export function createDashScopeEmbedder(
   const batchSize = Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE);
   const maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
   const baseDelayMs = options.baseDelayMs ?? 300;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS;
   const fetchFn = options.fetchImpl ?? fetch;
 
   return async (texts: string[]) => {
@@ -75,6 +79,7 @@ export function createDashScopeEmbedder(
                 Authorization: `Bearer ${apiKey}`,
                 'Content-Type': 'application/json',
               },
+              signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
               body: JSON.stringify({
                 model,
                 input: batch,

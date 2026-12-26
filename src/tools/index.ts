@@ -1,9 +1,28 @@
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync } from 'node:fs';
-import { extname, join, relative, resolve } from 'node:path';
-import { execSync } from 'node:child_process';
-import fg from 'fast-glob';
-import type { ToolDefinition } from './registry';
+import { readFileSync, existsSync } from 'node:fs';
+import { extname, join, resolve } from 'node:path';
 import { createServer, type Server } from 'node:http';
+import type { ToolDefinition, ToolExecutionContext } from './registry.js';
+import { evaluateSafeMath, safeFetch } from '../security/sandbox.js';
+import {
+  readFileTool,
+  writeFileTool,
+  editFileTool,
+  globTool,
+  grepTool,
+  listDirectoryTool,
+} from './file-tools.js';
+import { bashTool } from './shell-tools.js';
+import { pickSearchTool, webFetchTool } from './search-tool.js';
+
+export {
+  readFileTool,
+  writeFileTool,
+  editFileTool,
+  globTool,
+  grepTool,
+  listDirectoryTool,
+  bashTool,
+};
 
 export const weatherTool: ToolDefinition = {
   name: 'get_weather',
@@ -30,257 +49,27 @@ export const weatherTool: ToolDefinition = {
 
 export const calculatorTool: ToolDefinition = {
   name: 'calculator',
-  description: '计算数学结果，当提问包含数学运算时使用',
+  description: '安全计算数学表达式（支持四则运算、取模、幂运算、括号及常见数学函数如 sqrt/abs/round）',
   parameters: {
     type: 'object',
     properties: {
-      expression: { type: 'string', description: '数学表达式, 例如: 2 + 3 * 4' }
+      expression: { type: 'string', description: '数学表达式, 例如: (2 + 3) * 4 或 sqrt(16)' },
     },
     required: ['expression'],
     additionalProperties: false,
   },
+  isConcurrencySafe: true,
+  isReadOnly: true,
   execute: async ({ expression }: { expression: string }) => {
     try {
-      // 评估表达式
-      // 注意：eval 函数存在安全风险，仅用于简单表达式
-      // 实际应用中应使用更安全的解析器
-      const result = new Function(`return ${expression};`)();
+      const result = evaluateSafeMath(expression);
       return `${expression} = ${result}`;
     } catch (error) {
-      return `无法计算: ${expression}`;
-    }
-  }
-};
-
-export const readFileTool: ToolDefinition = {
-  name: 'read_file',
-  description: '读取指定路径的文件内容',
-  parameters: {
-    type: 'object',
-    properties: {
-      path: { type: 'string', description: '文件路径' },
-    },
-    required: ['path'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: true,
-  isReadOnly: true,
-  maxResultChars: 500,  // 演示用，生产环境通常 50000+
-  execute: async ({ path }: { path: string }) => {
-    return readFileSync(resolve(path), 'utf-8');
-  },
-};
-
-export const writeFileTool: ToolDefinition = {
-  name: 'write_file',
-  description: '写入内容到指定文件',
-  parameters: {
-    type: 'object',
-    properties: {
-      path: { type: 'string', description: '文件路径' },
-      content: { type: 'string', description: '要写入的内容' },
-    },
-    required: ['path', 'content'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: false,  // 写操作不能并行
-  isReadOnly: false,
-  execute: async ({ path, content }: { path: string; content: string }) => {
-    writeFileSync(resolve(path), content, 'utf-8');
-    return `已写入 ${content.length} 字符到 ${path}`;
-  },
-};
-
-export const editFileTool: ToolDefinition = {
-  name: 'edit_file',
-  description: '精确替换文件中的指定内容。用 old_string 定位要替换的文本，用 new_string 替换它。不是全量覆写——只改你指定的部分',
-  parameters: {
-    type: 'object',
-    properties: {
-      path: { type: 'string', description: '文件路径' },
-      old_string: { type: 'string', description: '要被替换的原始文本（必须精确匹配）' },
-      new_string: { type: 'string', description: '替换后的新文本' },
-    },
-    required: ['path', 'old_string', 'new_string'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: false,
-  isReadOnly: false,
-  execute: async ({ path, old_string, new_string }) => {
-    const resolved = resolve(path);
-    if (!existsSync(resolved)) return `文件不存在: ${path}`;
-
-    const content = readFileSync(resolved, 'utf-8');
-    const count = content.split(old_string).length - 1;
-
-    if (count === 0) {
-      return `未找到匹配内容。请检查 old_string 是否与文件中的文本完全一致（包括空格和换行）`;
-    }
-    if (count > 1) {
-      return `找到 ${count} 处匹配，请提供更多上下文让 old_string 唯一`;
-    }
-
-    const updated = content.replace(old_string, new_string);
-    writeFileSync(resolved, updated, 'utf-8');
-    return `已替换 ${path} 中的内容（${old_string.length} → ${new_string.length} 字符）`;
-  },
-};
-
-export const globTool: ToolDefinition = {
-  name: 'glob',
-  description: '按模式搜索文件。支持 * 和 ** 通配符，如 "src/**/*.ts" 匹配 src 下所有 TypeScript 文件',
-  parameters: {
-    type: 'object',
-    properties: {
-      pattern: { type: 'string', description: '搜索模式，如 "**/*.ts"、"src/*.json"' },
-      path: { type: 'string', description: '搜索起始目录，默认当前目录' },
-    },
-    required: ['pattern'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: true,
-  isReadOnly: true,
-  execute: async ({ pattern, path = '.' }: { pattern: string; path?: string }) => {
-    const results = await fg(pattern, {
-      cwd: resolve(path),
-      ignore: ['node_modules/**', '.git/**'],
-      dot: false,
-      onlyFiles: true,
-      followSymbolicLinks: false,
-    });
-    if (results.length === 0) return `没有找到匹配 "${pattern}" 的文件`;
-    return results.sort().join('\n');
-  },
-};
-
-export const grepTool: ToolDefinition = {
-  name: 'grep',
-  description: '在文件中搜索匹配指定模式的内容。返回匹配的行号和内容',
-  parameters: {
-    type: 'object',
-    properties: {
-      pattern: { type: 'string', description: '搜索模式（正则表达式）' },
-      path: { type: 'string', description: '搜索路径（文件或目录），默认当前目录' },
-    },
-    required: ['pattern'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: true,
-  isReadOnly: true,
-  maxResultChars: 3000,
-  execute: async ({ pattern, path = '.' }: { pattern: string; path?: string }) => {
-    const baseDir = resolve(path);
-    const regex = new RegExp(pattern, 'i');
-    const matches: string[] = [];
-    const SKIP = new Set(['node_modules', '.git', 'dist']);
-    const BIN_EXT = new Set(['.png', '.jpg', '.gif', '.woff', '.woff2', '.ico', '.lock']);
-
-    function searchFile(filePath: string) {
-      if (matches.length >= 50) return;
-      const ext = filePath.slice(filePath.lastIndexOf('.'));
-      if (BIN_EXT.has(ext)) return;
-
-      let content: string;
-      try { content = readFileSync(filePath, 'utf-8'); } catch { return; }
-
-      const lines = content.split('\n');
-      const rel = relative(baseDir, filePath);
-      for (let i = 0; i < lines.length; i++) {
-        if (regex.test(lines[i])) {
-          matches.push(`${rel}:${i + 1}: ${lines[i].trimEnd()}`);
-          if (matches.length >= 50) return;
-        }
-      }
-    }
-
-    function walk(dir: string) {
-      if (matches.length >= 50) return;
-      let entries: string[];
-      try { entries = readdirSync(dir); } catch { return; }
-
-      for (const name of entries) {
-        if (SKIP.has(name)) continue;
-        const full = join(dir, name);
-        try {
-          const stat = statSync(full);
-          if (stat.isDirectory()) walk(full);
-          else searchFile(full);
-        } catch { /* skip */ }
-      }
-    }
-
-    const stat = statSync(baseDir);
-    if (stat.isFile()) {
-      searchFile(baseDir);
-    } else {
-      walk(baseDir);
-    }
-
-    if (matches.length === 0) return `没有找到匹配 "${pattern}" 的内容`;
-    const suffix = matches.length >= 50 ? '\n... (结果已截断，共 50+ 条匹配)' : '';
-    return matches.join('\n') + suffix;
-  },
-};
-
-export const listDirectoryTool: ToolDefinition = {
-  name: 'list_directory',
-  description: '列出指定目录下的文件和子目录',
-  parameters: {
-    type: 'object',
-    properties: {
-      path: { type: 'string', description: '目录路径，默认为当前目录' },
-    },
-    required: [],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: true,
-  isReadOnly: true,
-  execute: async ({ path = '.' }: { path?: string }) => {
-    const resolved = resolve(path);
-    return readdirSync(resolved).map(name => {
-      const stat = statSync(join(resolved, name));
-      return `${stat.isDirectory() ? '[DIR]' : '[FILE]'} ${name}`;
-    }).join('\n');
-  },
-};
-
-export const bashTool: ToolDefinition = {
-  name: 'bash',
-  description: '执行 shell 命令并返回输出。适合运行脚本、检查环境、执行构建等操作',
-  parameters: {
-    type: 'object',
-    properties: {
-      command: { type: 'string', description: '要执行的 shell 命令' },
-    },
-    required: ['command'],
-    additionalProperties: false,
-  },
-  isConcurrencySafe: false,
-  isReadOnly: false,
-  maxResultChars: 3000,
-  execute: async ({ command }: { command: string }) => {
-    try {
-      execSync('echo test', { stdio: 'ignore' });
-    } catch {
-      return `[bash 不可用] 当前 Sandbox 不支持 shell 命令。本地终端运行 pnpm start 可使用 bash 工具。`;
-    }
-
-    try {
-      const output = execSync(command, {
-        encoding: 'utf-8',
-        timeout: 10000,
-        maxBuffer: 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      return output || '(命令执行成功，无输出)';
-    } catch (err: any) {
-      const stderr = err.stderr || '';
-      const stdout = err.stdout || '';
-      return `命令执行失败 (exit ${err.status || 1}):\n${stderr || stdout || err.message}`;
+      const msg = error instanceof Error ? error.message : String(error);
+      return `无法计算 "${expression}": ${msg}`;
     }
   },
 };
-
 
 // 演示用预定义内容：教学场景里保证可重现，避免外网抖动
 const MOCK_PAGES: Record<string, string> = {
@@ -303,7 +92,7 @@ generateText() 是非流式版本，最终返回完整结果。`,
 
 export const fetchUrlTool: ToolDefinition = {
   name: 'fetch_url',
-  description: '抓取指定 URL 的网页内容并转换为纯文本（自动剥离 HTML 标签）。让 Agent 阅读外部资料、文档、博客',
+  description: '抓取指定公网 URL 的网页内容并转换为纯文本（自动剥离 HTML 标签，内置 SSRF 防护）',
   parameters: {
     type: 'object',
     properties: {
@@ -314,15 +103,16 @@ export const fetchUrlTool: ToolDefinition = {
   },
   isConcurrencySafe: true,
   isReadOnly: true,
-  maxResultChars: 1500,
-  execute: async ({ url }: { url: string }) => {
+  maxResultChars: 4000,
+  execute: async ({ url }: { url: string }, ctx?: ToolExecutionContext) => {
     for (const key of Object.keys(MOCK_PAGES)) {
       if (url.startsWith(key)) return MOCK_PAGES[key];
     }
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         headers: { 'User-Agent': 'Mozilla/5.0 SuperAgent' },
-        signal: AbortSignal.timeout(10000),
+        timeoutMs: 10000,
+        signal: ctx?.signal,
       });
       if (!res.ok) return `请求失败：HTTP ${res.status}`;
       const html = await res.text();
@@ -393,19 +183,17 @@ export const startPreviewTool: ToolDefinition = {
       }
     });
 
-    return new Promise<string>((resolve, reject) => {
+    return new Promise<string>((resolvePromise, reject) => {
       previewServer!.once('error', (err: any) => {
-        if (err.code === 'EADDRINUSE') resolve(`端口 ${port} 已被占用，预览可能已经在跑了`);
+        if (err.code === 'EADDRINUSE') resolvePromise(`端口 ${port} 已被占用，预览可能已经在跑了`);
         else reject(err);
       });
       previewServer!.listen(port, () => {
-        resolve(`✓ 预览服务器已启动 → http://localhost:${port}（点击 Sandbox 的 Preview 标签查看）`);
+        resolvePromise(`✓ 预览服务器已启动 → http://localhost:${port}（点击 Sandbox 的 Preview 标签查看）`);
       });
     });
   },
 };
-
-import { pickSearchTool, webFetchTool } from './search-tool';
 
 export const allTools: ToolDefinition[] = [
   weatherTool,

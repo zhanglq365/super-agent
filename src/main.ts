@@ -7,7 +7,14 @@ import { ToolRegistry, type ToolScope } from './tools/registry';
 import { allTools } from './tools';
 import { agentLoop } from './agent/loop';
 import { createMockModel } from './mock-model';
-import { MockMCPClient } from './tools/mcp-client.js';
+import {
+  MockMCPClient,
+  RemoteMCPClient,
+  StdioMCPClient,
+  type IMCPClient,
+} from './tools/mcp-client.js';
+import { createCliApprovalProvider } from './security/approval.js';
+import { classifyBashCommand } from './security/bash-classifier.js';
 import { SessionStore } from './session/store';
 import { coreRules, deferredTools, PromptBuilder, sessionContext, toolGuide, type PromptContext } from './context/prompt-builder';
 import { estimateMessageTokens } from './context/defense';
@@ -61,15 +68,56 @@ function createModel(cfg: SuperAgentConfig['model']) {
 }
 const model = createModel(config.model);
 
+function createMCPClientFromConfig(
+  serverCfg: SuperAgentConfig['mcpServers'][number],
+): IMCPClient {
+  if (serverCfg.transport === 'mock') {
+    return new MockMCPClient();
+  }
+  if (serverCfg.transport === 'http') {
+    if (!serverCfg.url) {
+      throw new Error(`MCP(${serverCfg.name}) transport=http 必须配置 url`);
+    }
+    return new RemoteMCPClient({
+      url: serverCfg.url,
+      headers: serverCfg.headers,
+      timeoutMs: serverCfg.timeoutMs,
+    });
+  }
+  if (!serverCfg.command) {
+    throw new Error(`MCP(${serverCfg.name}) transport=stdio 必须配置 command`);
+  }
+  return new StdioMCPClient(
+    serverCfg.command,
+    serverCfg.args,
+    serverCfg.env,
+    serverCfg.timeoutMs,
+  );
+}
+
 async function connectMCP() {
-  const mockClient = new MockMCPClient();
-  const tools = await registry.registerMCPServer('github', mockClient);
-  console.log(`  已注册 ${tools.length} 个 Mock MCP 工具`);
+  if (config.mcpServers.length === 0) return;
+
+  for (const serverCfg of config.mcpServers) {
+    if (!serverCfg.enabled) {
+      console.log(`  - MCP:${serverCfg.name} — 已禁用`);
+      continue;
+    }
+    try {
+      const client = createMCPClientFromConfig(serverCfg);
+      const tools = await registry.registerMCPServer(serverCfg.name, client);
+      console.log(`  ✓ MCP:${serverCfg.name} (${serverCfg.transport}) — ${tools.length} 个工具`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`  ✗ MCP:${serverCfg.name} 连接失败: ${msg}`);
+    }
+  }
 }
 
 // ── Registry ────────────────────────────────
 const registry = new ToolRegistry();
 registry.setRole(config.security.defaultRole);
+registry.setWorkspaceRoot(config.security.workspaceRoot);
 registry.register(...allTools);
 registry.register(createToolSearchTool(registry));
 
@@ -147,6 +195,31 @@ const availablePlugins = new Map<string, PluginDefinition>([
 
 // ── Security: Hook Pipeline ────────────────────────────────
 const hookPipeline = new HookPipeline();
+
+if (config.security.requireApproval) {
+  // HITL 策略 Hook：中危 Shell 命令与敏感配置文件写入需要人工审批
+  hookPipeline.registerPre('hitl-policy', (toolName, input) => {
+    if (toolName === 'bash' && typeof (input as any)?.command === 'string') {
+      const risk = classifyBashCommand((input as any).command);
+      if (risk.level === 'moderate') {
+        return {
+          action: 'ask',
+          reason: `中危 Shell 命令 (${risk.reason}): ${(input as any).command}`,
+        };
+      }
+    }
+    if (toolName === 'write_file' || toolName === 'edit_file') {
+      const target = String((input as any)?.path || '');
+      if (/(^|\/)(package\.json|tsconfig\.json|super-agent\.config\.json|Dockerfile|docker-compose\.ya?ml)$/i.test(target)) {
+        return {
+          action: 'ask',
+          reason: `修改关键工程配置文件: ${target}`,
+        };
+      }
+    }
+    return { action: 'allow' };
+  });
+}
 
 if (config.security.auditLog) {
   // 示例 Pre Hook: 写文件前记录日志
@@ -278,7 +351,13 @@ export async function startAgent() {
     cronService.start();
   }
 
-  const cliScope = registry.createScope({ sessionId: config.session.id });
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const cliScope = registry.createScope({
+    sessionId: config.session.id,
+    workspaceRoot: config.security.workspaceRoot,
+    approvalProvider: createCliApprovalProvider(rl),
+    approvalTimeoutMs: config.security.approvalTimeoutMs,
+  });
   const store = new SessionStore(config.session.id);
   const shouldContinue = process.argv.includes('--continue') || process.argv.includes('-c');
   let messages: ModelMessage[] = [];
@@ -300,7 +379,6 @@ export async function startAgent() {
 
   const cliGuard = new ContextGuard(undefined, restoredSummary);
 
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
   let shuttingDown = false;
 
   async function shutdown() {

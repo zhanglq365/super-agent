@@ -1,5 +1,6 @@
-import type { ToolDefinition } from './registry.js';
+import type { ToolDefinition, ToolExecutionContext } from './registry.js';
 import TurndownService from 'turndown';
+import { safeFetch } from '../security/sandbox.js';
 
 // ── Tavily（自动挡）──────────────────────────────
 
@@ -121,14 +122,15 @@ export const webFetchTool: ToolDefinition = {
   isConcurrencySafe: true,
   isReadOnly: true,
   maxResultChars: 3000,
-  execute: async ({ url }: { url: string }) => {
+  execute: async ({ url }: { url: string }, ctx?: ToolExecutionContext) => {
     try {
-      const res = await fetch(url, {
+      const res = await safeFetch(url, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; SuperAgent/1.0)',
           'Accept': 'text/html,application/xhtml+xml',
         },
-        signal: AbortSignal.timeout(15000),
+        timeoutMs: 15000,
+        signal: ctx?.signal,
       });
 
       if (!res.ok) return `抓取失败: HTTP ${res.status}`;

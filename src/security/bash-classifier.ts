@@ -16,6 +16,8 @@ const DANGEROUS_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\bchmod\s+777\b/, reason: '开放所有权限' },
   { pattern: /\bcurl\b.*\|\s*(ba)?sh/, reason: '远程脚本执行' },
   { pattern: /\bwget\b.*\|\s*(ba)?sh/, reason: '远程脚本执行' },
+  { pattern: /\bbase64\b.*(-d|--decode).*\|\s*(ba)?sh/, reason: '混淆脚本解码执行' },
+  { pattern: /\bnc\b.*(-e|-c)\s*(\/bin\/)?(ba)?sh/, reason: '反弹 Shell' },
   { pattern: /\beval\b/, reason: 'eval 动态执行' },
   { pattern: />\s*\/etc\//, reason: '覆写系统配置' },
 ];
@@ -31,6 +33,7 @@ const MODERATE_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\bgit\s+reset\s+--hard\b/, reason: 'Git 硬重置' },
   { pattern: /\bnpm\s+publish\b/, reason: '发布 npm 包' },
   { pattern: /\bdocker\s+rm\b/, reason: '删除容器' },
+  { pattern: /\b(python3?|perl|ruby)\s+-c\b/, reason: '内联脚本解释器执行' },
 ];
 
 export function classifyBashCommand(command: string): ClassifyResult {

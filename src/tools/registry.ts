@@ -4,12 +4,18 @@ import type { HookPipeline } from '../security/hooks.js';
 import type { Role } from '../security/roles.js';
 import { canUseTool } from '../security/roles.js';
 import { classifyBashCommand } from '../security/bash-classifier.js';
+import {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  requestApprovalWithTimeout,
+  type ApprovalProvider,
+} from '../security/approval.js';
 
 export interface ToolExecutionContext {
   sessionId?: string;
   role: Role;
   depth: number;
   signal?: AbortSignal;
+  workspaceRoot?: string;
   scope: ToolScope;
 }
 
@@ -38,6 +44,9 @@ export interface ChildScopeOptions {
   role?: Role;
   profile?: string;
   depth?: number;
+  workspaceRoot?: string;
+  approvalProvider?: ApprovalProvider;
+  approvalTimeoutMs?: number;
   excludeTools?: Set<string>;
   allowTools?: Set<string>;
 }
@@ -109,6 +118,9 @@ export interface SessionToolScopeInit {
   role?: Role;
   profile?: string;
   depth?: number;
+  workspaceRoot?: string;
+  approvalProvider?: ApprovalProvider;
+  approvalTimeoutMs?: number;
   discoveredTools?: Iterable<string>;
   excludeTools?: Set<string>;
   allowTools?: Set<string>;
@@ -118,6 +130,10 @@ export class SessionToolScope implements ToolScope {
   private activeProfile: string;
   private currentRole: Role;
   private discoveredTools: Set<string>;
+  private sessionApprovedTools = new Set<string>();
+  private workspaceRoot?: string;
+  private approvalProvider?: ApprovalProvider;
+  private approvalTimeoutMs: number;
   private readonly sessionId?: string;
   private readonly depth: number;
   private readonly excludeTools?: Set<string>;
@@ -132,9 +148,29 @@ export class SessionToolScope implements ToolScope {
     this.currentRole = init.role ?? 'owner';
     this.activeProfile = init.profile ?? 'full';
     this.depth = init.depth ?? 0;
+    this.workspaceRoot = init.workspaceRoot;
+    this.approvalProvider = init.approvalProvider;
+    this.approvalTimeoutMs = init.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS;
     this.discoveredTools = new Set(init.discoveredTools ?? []);
     this.excludeTools = init.excludeTools ? new Set(init.excludeTools) : undefined;
     this.allowTools = init.allowTools ? new Set(init.allowTools) : undefined;
+  }
+
+  setWorkspaceRoot(root: string): void {
+    this.workspaceRoot = root;
+  }
+
+  getWorkspaceRoot(): string | undefined {
+    return this.workspaceRoot;
+  }
+
+  setApprovalProvider(provider: ApprovalProvider | undefined, timeoutMs?: number): void {
+    this.approvalProvider = provider;
+    if (timeoutMs !== undefined) this.approvalTimeoutMs = timeoutMs;
+  }
+
+  getApprovalProvider(): ApprovalProvider | undefined {
+    return this.approvalProvider;
   }
 
   getSessionId(): string | undefined {
@@ -325,6 +361,9 @@ export class SessionToolScope implements ToolScope {
       role: options.role ?? this.currentRole,
       profile: options.profile ?? this.activeProfile,
       depth: options.depth ?? this.depth + 1,
+      workspaceRoot: options.workspaceRoot ?? this.workspaceRoot,
+      approvalProvider: options.approvalProvider ?? this.approvalProvider,
+      approvalTimeoutMs: options.approvalTimeoutMs ?? this.approvalTimeoutMs,
       discoveredTools: this.discoveredTools,
       excludeTools: mergedExcludes.size > 0 ? mergedExcludes : undefined,
       allowTools: mergedAllows,
@@ -360,25 +399,60 @@ export class SessionToolScope implements ToolScope {
         description: tool.description,
         inputSchema: jsonSchema(tool.parameters as any),
         execute: async (input: any) => {
-          // Bash 风险检测
+          let approvalReason: string | undefined;
+
+          // 1. Bash 风险检测
           if (toolName === 'bash' && input?.command) {
             const risk = classifyBashCommand(input.command);
             if (risk.level === 'dangerous') {
               return `[拒绝执行] 检测到危险操作: ${risk.reason}\n命令: ${input.command}`;
             }
             if (risk.level === 'moderate') {
-              console.log(`  [安全] ⚠ ${risk.reason}: ${input.command}`);
+              if (scope.approvalProvider) {
+                approvalReason = `中危 Shell 命令 (${risk.reason}): ${input.command}`;
+              } else {
+                console.log(`  [安全] ⚠ ${risk.reason}: ${input.command}`);
+              }
             }
           }
 
-          // Pre Hook
+          // 2. Pre Hook（支持 allow / block / modify / ask）
           if (hookPipeline) {
             const preResult = await hookPipeline.runPre(toolName, input);
             if (preResult.action === 'block') {
               return `[Hook 拦截] ${preResult.reason || '操作被阻止'}`;
             }
-            if (preResult.action === 'modify' && preResult.modifiedInput !== undefined) {
+            if (preResult.modifiedInput !== undefined) {
               input = preResult.modifiedInput;
+            }
+            if (preResult.action === 'ask') {
+              approvalReason = preResult.reason || `操作 ${toolName} 需要人工审批`;
+            }
+          }
+
+          // 3. HITL 人工审批（Fail-Closed：未配置审批器或超时/拒绝均阻止执行）
+          if (approvalReason && !scope.sessionApprovedTools.has(toolName)) {
+            if (!scope.approvalProvider) {
+              return `[审批拒绝] ${approvalReason}（当前会话未配置人工审批通道，按安全策略默认拒绝）`;
+            }
+            const approval = await requestApprovalWithTimeout(
+              scope.approvalProvider,
+              {
+                toolName,
+                input,
+                reason: approvalReason,
+                sessionId: options.sessionId ?? scope.sessionId,
+              },
+              {
+                timeoutMs: scope.approvalTimeoutMs,
+                signal: options.signal,
+              },
+            );
+            if (approval.decision === 'deny') {
+              return `[人工拒绝] 未获批准执行 ${toolName}（原因: ${approval.reason || approvalReason}）。请调整方案或向用户确认。`;
+            }
+            if (approval.decision === 'allow-session') {
+              scope.sessionApprovedTools.add(toolName);
             }
           }
 
@@ -395,6 +469,7 @@ export class SessionToolScope implements ToolScope {
               role: scope.currentRole,
               depth: scope.depth,
               signal: options.signal,
+              workspaceRoot: scope.workspaceRoot,
               scope,
             };
             const raw = await executeFn(input, execCtx);
@@ -446,8 +521,22 @@ export class ToolRegistry implements ToolScope {
     return new SessionToolScope(this, {
       role: init.role ?? this.defaultScope.getRole(),
       profile: init.profile ?? this.defaultScope.getProfile(),
+      workspaceRoot: init.workspaceRoot ?? this.defaultScope.getWorkspaceRoot(),
+      approvalProvider: init.approvalProvider ?? this.defaultScope.getApprovalProvider(),
       ...init,
     });
+  }
+
+  setWorkspaceRoot(root: string): void {
+    this.defaultScope.setWorkspaceRoot(root);
+  }
+
+  getWorkspaceRoot(): string | undefined {
+    return this.defaultScope.getWorkspaceRoot();
+  }
+
+  setApprovalProvider(provider: ApprovalProvider | undefined, timeoutMs?: number): void {
+    this.defaultScope.setApprovalProvider(provider, timeoutMs);
   }
 
   register(...tools: ToolDefinition[]): void {

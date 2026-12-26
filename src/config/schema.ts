@@ -35,8 +35,23 @@ export const RoleSchema = z.preprocess(
   z.enum(['owner', 'collaborator', 'guest']).default('owner'),
 );
 
+export const McpServerConfigSchema = z.object({
+  name: z.string(),
+  enabled: z.boolean().default(true),
+  transport: z.enum(['stdio', 'http', 'mock']).default('stdio'),
+  command: z.string().optional(),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).default({}),
+  url: z.string().optional(),
+  headers: z.record(z.string(), z.string()).default({}),
+  timeoutMs: z.number().min(1000).max(120000).default(15000),
+});
+
 export const SecurityConfigSchema = z.object({
   defaultRole: RoleSchema,
+  workspaceRoot: z.string().default('.'),
+  requireApproval: z.boolean().default(true),
+  approvalTimeoutMs: z.number().min(1000).max(300000).default(60000),
   auditLog: z.boolean().default(true),
   bashTimestamp: z.boolean().default(true),
 });
@@ -67,6 +82,7 @@ export const SuperAgentConfigSchema = z.object({
   version: z.string().default('1.0'),
   model: ModelConfigSchema.prefault({}),
   plugins: z.array(PluginConfigSchema).default([]),
+  mcpServers: z.array(McpServerConfigSchema).default([]),
   channels: ChannelConfigSchema.prefault({}),
   agents: AgentConfigSchema.prefault({}),
   security: SecurityConfigSchema.prefault({}),

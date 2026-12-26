@@ -185,19 +185,49 @@ export class StdioMCPClient implements IMCPClient {
   private requestId = 0;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   private serverName: string;
+  private closed = false;
+  private exitReason: string | null = null;
 
-  constructor(private command: string, private args: string[], private env?: Record<string, string>) {
-    this.serverName = args[args.length - 1]?.replace(/^@.*\//, '') || 'mcp-server';
+  constructor(
+    private command: string,
+    private args: string[],
+    private env?: Record<string, string>,
+    private timeoutMs = 15000,
+  ) {
+    this.serverName = args[args.length - 1]?.replace(/^@.*\//, '') || command || 'mcp-server';
+  }
+
+  private failAllPending(reason: string): void {
+    this.exitReason = reason;
+    const err = new Error(reason);
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const p of entries) {
+      p.reject(err);
+    }
   }
 
   async connect(): Promise<void> {
+    this.closed = false;
+    this.exitReason = null;
+
     this.process = spawn(this.command, this.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...this.env },
     });
 
     this.process.on('error', (err) => {
-      console.error(`  [MCP] 进程启动失败: ${err.message}`);
+      const reason = `MCP(${this.serverName}) 进程启动失败: ${err.message}`;
+      this.failAllPending(reason);
+    });
+
+    this.process.on('exit', (code, signal) => {
+      const detail = code !== null ? `exit ${code}` : `signal ${signal ?? 'unknown'}`;
+      this.failAllPending(`MCP(${this.serverName}) 子进程已退出 (${detail})`);
+    });
+
+    this.process.stdin?.on('error', (err) => {
+      this.failAllPending(`MCP(${this.serverName}) stdin 写入异常: ${err.message}`);
     });
 
     this.process.stderr?.on('data', () => { });
@@ -224,19 +254,31 @@ export class StdioMCPClient implements IMCPClient {
       clientInfo: { name: 'super-agent', version: '0.5.0' },
     });
 
-    this.process.stdin!.write(JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'notifications/initialized',
-    }) + '\n');
+    if (this.process?.stdin && !this.process.stdin.destroyed) {
+      this.process.stdin.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/initialized',
+      }) + '\n');
+    }
   }
 
   private send(method: string, params?: any): Promise<any> {
+    if (this.closed) {
+      return Promise.reject(new Error(`MCP(${this.serverName}) 客户端已关闭`));
+    }
+    if (this.exitReason) {
+      return Promise.reject(new Error(this.exitReason));
+    }
+    if (!this.process || !this.process.stdin || this.process.exitCode !== null || this.process.stdin.destroyed) {
+      return Promise.reject(new Error(`MCP(${this.serverName}) 子进程未运行`));
+    }
+
     return new Promise((resolve, reject) => {
       const id = ++this.requestId;
       const timeout = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`MCP request timeout: ${method}`));
-      }, 15000);
+        reject(new Error(`MCP(${this.serverName}) request timeout: ${method}`));
+      }, this.timeoutMs);
 
       this.pending.set(id, {
         resolve: (v: any) => { clearTimeout(timeout); resolve(v); },
@@ -244,7 +286,13 @@ export class StdioMCPClient implements IMCPClient {
       });
 
       const msg = JSON.stringify({ jsonrpc: '2.0', id, method, params });
-      this.process!.stdin!.write(msg + '\n');
+      try {
+        this.process!.stdin!.write(msg + '\n');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timeout);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -262,8 +310,18 @@ export class StdioMCPClient implements IMCPClient {
   }
 
   async close(): Promise<void> {
-    if (this.rl) this.rl.close();
-    if (this.process) this.process.kill();
+    this.closed = true;
+    this.failAllPending(`MCP(${this.serverName}) 客户端已关闭`);
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    if (this.process) {
+      try {
+        this.process.kill();
+      } catch { /* ignore */ }
+      this.process = null;
+    }
   }
 }
 

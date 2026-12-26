@@ -1,4 +1,4 @@
-export type HookAction = 'allow' | 'block' | 'modify';
+export type HookAction = 'allow' | 'block' | 'modify' | 'ask';
 
 export interface HookResult {
   action: HookAction;
@@ -24,6 +24,7 @@ export class HookPipeline {
 
   async runPre(toolName: string, input: unknown): Promise<HookResult> {
     let currentInput = input;
+    let wasModified = false;
 
     for (const hook of this.preHooks) {
       try {
@@ -32,8 +33,16 @@ export class HookPipeline {
           console.log(`  [hook:${hook.name}] 拦截 ${toolName}: ${result.reason}`);
           return result;
         }
+        if (result.action === 'ask') {
+          return {
+            action: 'ask',
+            reason: result.reason || `Hook "${hook.name}" 要求人工审批`,
+            modifiedInput: wasModified ? currentInput : result.modifiedInput,
+          };
+        }
         if (result.action === 'modify' && result.modifiedInput !== undefined) {
           currentInput = result.modifiedInput;
+          wasModified = true;
           console.log(`  [hook:${hook.name}] 修改了 ${toolName} 的输入`);
         }
       } catch (err) {
@@ -42,7 +51,9 @@ export class HookPipeline {
       }
     }
 
-    return { action: 'allow' };
+    return wasModified
+      ? { action: 'modify', modifiedInput: currentInput }
+      : { action: 'allow' };
   }
 
   async runPost(toolName: string, input: unknown, output: unknown): Promise<HookResult> {

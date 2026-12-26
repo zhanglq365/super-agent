@@ -3,6 +3,10 @@ import { z } from 'zod';
 export const ModelConfigSchema = z.object({
   provider: z.enum(['dashscope', 'openai', 'custom']).default('dashscope'),
   name: z.string().default('qwen-plus-latest'),
+  /** 主模型连续失败/超时或触发 FinOps 软配额时自动降级的备用模型名 */
+  fallbackName: z.string().default(''),
+  /** 专用于 ContextGuard 摘要压缩的低成本模型名（留空则复用主模型） */
+  summaryName: z.string().default(''),
   baseURL: z.string().default('https://dashscope.aliyuncs.com/compatible-mode/v1'),
   apiKey: z.string().default(''),
 });
@@ -87,6 +91,16 @@ export const ServerConfigSchema = z.object({
   apiKey: z.string().default(''),
 });
 
+export const FinOpsConfigSchema = z.object({
+  maxRequestsPerMinute: z.number().min(0).default(30),
+  dailyUserBudgetUsd: z.number().min(0).default(5.0),
+  dailyGlobalBudgetUsd: z.number().min(0).default(50.0),
+  softBudgetRatio: z.number().min(0.1).max(1).default(0.8),
+  maxInputChars: z.number().min(256).default(32000),
+  redactOutput: z.boolean().default(true),
+  drainTimeoutMs: z.number().min(1000).max(120000).default(20000),
+});
+
 export const SuperAgentConfigSchema = z.object({
   version: z.string().default('1.0'),
   model: ModelConfigSchema.prefault({}),
@@ -96,6 +110,7 @@ export const SuperAgentConfigSchema = z.object({
   server: ServerConfigSchema.prefault({}),
   agents: AgentConfigSchema.prefault({}),
   security: SecurityConfigSchema.prefault({}),
+  finops: FinOpsConfigSchema.prefault({}),
   memory: MemoryConfigSchema.prefault({}),
   rag: RagConfigSchema.prefault({}),
   cron: CronConfigSchema.prefault({}),

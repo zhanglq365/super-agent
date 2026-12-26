@@ -1,0 +1,34 @@
+services:
+  super-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: super-agent
+    restart: unless-stopped
+    # 预留 30s 优雅停机宽限期，配合应用内 drainTimeoutMs(20s) 等待在途流式请求自然完成
+    stop_grace_period: 30s
+    ports:
+      - "${PORT:-3001}:3001"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=3001
+      - LOG_FORMAT=json
+    volumes:
+      # 持久化有状态目录与知识库（容器重建后会话、记忆、定时任务与 RAG 索引完整保留）
+      - super_agent_sessions:/app/.sessions
+      - super_agent_memory:/app/.memory
+      - super_agent_usage:/app/.usage
+      - super_agent_traces:/app/.traces
+      - super_agent_cron:/app/.cron
+      - ./docs:/app/docs:ro
+      - ./super-agent.config.json:/app/super-agent.config.json:ro
+
+volumes:
+  super_agent_sessions:
+  super_agent_memory:
+  super_agent_usage:
+  super_agent_traces:
+  super_agent_cron:

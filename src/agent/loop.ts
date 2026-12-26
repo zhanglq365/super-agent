@@ -18,11 +18,18 @@ export type AgentLoopEvent =
   | { type: 'loop-detected'; level: 'warning' | 'critical'; message: string }
   | { type: 'context-compacted'; report: ContextGuardReport }
   | { type: 'retry'; attempt: number; maxRetries: number; delayMs: number; error: unknown }
+  | { type: 'model-fallback'; fromModel: string; toModel: string; reason: string }
   | { type: 'step-finish'; step: number; usage: StepUsage; cost?: number }
   | { type: 'stopped'; reason: 'completed' | 'aborted' | 'loop-critical' | 'token-budget' | 'max-steps' };
 
 export interface AgentLoopOptions {
   tracker?: UsageTracker;
+  /** 主模型连续重试耗尽（429/5xx/超时）后自动切换的备用降级模型 */
+  fallbackModel?: any;
+  /** 专用于 ContextGuard 摘要压缩的低成本模型（如 flash/turbo） */
+  summaryModel?: any;
+  /** 单步最大重试次数（默认 3） */
+  maxRetries?: number;
   tag?: string;
   maxSteps?: number;
   signal?: AbortSignal;
@@ -111,6 +118,8 @@ export async function agentLoop(
   const guard = opts.contextGuard === false ? undefined : (opts.contextGuard ?? new ContextGuard());
   const prefix = tag ? `  ${tag} ` : '';
   const stepLimit = opts.maxSteps ?? MAX_STEPS;
+  const retryLimit = opts.maxRetries ?? MAX_RETRIES;
+  let activeModel = model;
 
   const log = (msg: string) => {
     if (!silent) console.log(msg);
@@ -139,7 +148,7 @@ export async function agentLoop(
     } else if (guard) {
       // 每步调用模型前先过水位线守卫：低水位零改动保 KV Cache，软水位清理旧工具输出，硬水位触发摘要
       const guardReport = await guard.beforeStep({
-        model,
+        model: opts.summaryModel ?? activeModel,
         messages,
         system,
         timestamps: opts.timestamps,
@@ -188,7 +197,7 @@ export async function agentLoop(
     for (let attempt = 1; ; attempt++) {
       try {
         const result = streamText({
-          model,
+          model: activeModel,
           system,
           tools: scope.toAISDKFormat({
             signal,
@@ -276,21 +285,40 @@ export async function agentLoop(
         break;
       } catch (error) {
         await trace?.recordAttemptError(step, attempt, error);
-        if (signal?.aborted || attempt > MAX_RETRIES || !isRetryable(error as Error)) {
-          await stepSpan?.end({
-            status: signal?.aborted ? 'cancelled' : 'failed',
-            error,
-          });
-          throw error;
+        const retryable = !signal?.aborted && isRetryable(error as Error);
+        if (retryable && attempt <= retryLimit) {
+          const delay = calculateDelay(attempt);
+          onEvent?.({ type: 'retry', attempt, maxRetries: retryLimit, delayMs: delay, error });
+          log(`  [重试] 第 ${attempt}/${retryLimit} 次，${delay}ms 后...`);
+          await sleep(delay);
+          hasToolCall = false;
+          fullText = '';
+          shouldBreak = false;
+          toolCallsById.clear();
+          continue;
         }
-        const delay = calculateDelay(attempt);
-        onEvent?.({ type: 'retry', attempt, maxRetries: MAX_RETRIES, delayMs: delay, error });
-        log(`  [重试] 第 ${attempt}/${MAX_RETRIES} 次，${delay}ms 后...`);
-        await sleep(delay);
-        hasToolCall = false;
-        fullText = '';
-        shouldBreak = false;
-        toolCallsById.clear();
+
+        // 高可用模型降级：主模型重试耗尽且仍为可重试故障时，自动切换至 fallbackModel 续跑
+        if (retryable && opts.fallbackModel && activeModel !== opts.fallbackModel) {
+          const fromId = activeModel?.modelId || 'primary-model';
+          const toId = opts.fallbackModel?.modelId || 'fallback-model';
+          const reason = error instanceof Error ? error.message : String(error);
+          activeModel = opts.fallbackModel;
+          onEvent?.({ type: 'model-fallback', fromModel: fromId, toModel: toId, reason });
+          log(`  [模型降级] ${fromId} 连续失败，已自动切换至备用模型 ${toId}`);
+          hasToolCall = false;
+          fullText = '';
+          shouldBreak = false;
+          toolCallsById.clear();
+          attempt = 0;
+          continue;
+        }
+
+        await stepSpan?.end({
+          status: signal?.aborted ? 'cancelled' : 'failed',
+          error,
+        });
+        throw error;
       }
     }
 
@@ -328,7 +356,7 @@ export async function agentLoop(
       usage: norm,
       parentSpanId: opts.parentSpanId,
     });
-    const stepRecord = tracker?.record(model?.modelId || 'mock-model', norm);
+    const stepRecord = tracker?.record(activeModel?.modelId || 'mock-model', norm);
     onEvent?.({ type: 'step-finish', step, usage: norm, cost: stepRecord?.cost });
     totalTokens += norm.inputTokens + norm.outputTokens + norm.cacheReadTokens + norm.cacheWriteTokens;
 

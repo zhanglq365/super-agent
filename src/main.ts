@@ -53,20 +53,35 @@ import { createAgentCommands } from './commands/agent.js';
 import type { SpawnContext } from './agents/spawn.js';
 import { loadConfig } from './config/loader';
 import { SuperAgentConfig } from './config/schema';
-import { LocalTraceRecorder } from './trace/recorder';
+import { LocalTraceRecorder, pruneOldTraces } from './trace/recorder';
 import { createAgentApiServer } from './server/api.js';
+import { FinOpsGuard } from './security/guardrails.js';
 
 dotenv.config({ path: ['.env'] });
 
 // ── 加载配置 ────────────────────────────────
 const config = loadConfig();
 
-function createModel(cfg: SuperAgentConfig['model']) {
+function createModel(cfg: SuperAgentConfig['model'], overrideModelName?: string) {
+  const modelName = overrideModelName || cfg.name;
   if (!cfg.apiKey) return createMockModel();
   const provider = createOpenAI({ baseURL: cfg.baseURL, apiKey: cfg.apiKey });
-  return provider.chat(cfg.name);
+  return provider.chat(modelName);
 }
 const model = createModel(config.model);
+const fallbackModel = config.model.fallbackName
+  ? createModel(config.model, config.model.fallbackName)
+  : undefined;
+const summaryModel = config.model.summaryName
+  ? createModel(config.model, config.model.summaryName)
+  : undefined;
+
+const finOpsGuard = new FinOpsGuard({
+  maxRequestsPerMinute: config.finops.maxRequestsPerMinute,
+  dailyUserBudgetUsd: config.finops.dailyUserBudgetUsd,
+  dailyGlobalBudgetUsd: config.finops.dailyGlobalBudgetUsd,
+  softBudgetRatio: config.finops.softBudgetRatio,
+});
 
 function createMCPClientFromConfig(
   serverCfg: SuperAgentConfig['mcpServers'][number],
@@ -298,7 +313,9 @@ const dispatch = createDispatcher([
   ...createAgentCommands(agentRegistry),
 ]);
 
-export async function startAgent() {
+export async function startAgent(options: { headless?: boolean } = {}) {
+  const headless = options.headless ?? false;
+  await pruneOldTraces('.traces', 14);
   await connectMCP();
 
   // 按配置文件加载已启用的插件
@@ -386,15 +403,22 @@ export async function startAgent() {
 
   const cliGuard = new ContextGuard(undefined, restoredSummary);
 
-  // 启动可选 HTTP/SSE API 网关
+  // 启动可选 HTTP/SSE API 网关（headless 容器模式下强制开启）
   let apiServerHandle: ReturnType<ReturnType<typeof createAgentApiServer>['listen']> | undefined;
   let apiRuntime: ReturnType<typeof createAgentApiServer> | undefined;
-  if (config.server.enabled) {
+  if (config.server.enabled || headless) {
+    const port = Number(process.env.PORT || config.server.port);
+    const host = process.env.HOST || (headless ? '0.0.0.0' : config.server.host);
     apiRuntime = createAgentApiServer({
       model,
+      fallbackModel,
+      summaryModel,
       registry,
       tracker,
-      apiKey: config.server.apiKey || undefined,
+      finOpsGuard,
+      maxInputChars: config.finops.maxInputChars,
+      redactOutput: config.finops.redactOutput,
+      apiKey: process.env.SUPER_AGENT_API_KEY || config.server.apiKey || undefined,
       defaultRole: config.security.defaultRole,
       approvalTimeoutMs: config.security.approvalTimeoutMs,
       buildSystem: (ctx) =>
@@ -409,8 +433,8 @@ export async function startAgent() {
         },
       }),
     });
-    apiServerHandle = apiRuntime.listen(config.server.port, config.server.host);
-    console.log(`  ✓ HTTP/SSE API 网关已启动 → http://${config.server.host}:${config.server.port}`);
+    apiServerHandle = apiRuntime.listen(port, host);
+    console.log(`  ✓ HTTP/SSE API 网关已启动 → http://${host}:${port}`);
   }
 
   let shuttingDown = false;
@@ -418,12 +442,20 @@ export async function startAgent() {
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
-    apiRuntime?.cancelAllRuns();
+    // 优雅停机序：先标 /readyz=503 并等待在途 Run 排水 → 停入口 → 停调度 → 刷盘 → 关 MCP & SQLite
+    if (apiRuntime) {
+      const drained = await apiRuntime.drain(config.finops.drainTimeoutMs);
+      if (!drained.drainedCleanly) {
+        console.log(`  [shutdown] 排水超时，已强制取消剩余 ${drained.remaining} 个在途任务`);
+      }
+    }
     apiServerHandle?.close();
     cronService.stop();
     await gateway.stopAll();
     await pluginManager.unloadAll();
     await registry.closeAllMCP();
+    await tracker.flush();
+    vectorStore.close();
     rl.close();
   }
 
@@ -478,6 +510,8 @@ export async function startAgent() {
           currentSystem,
           {
             tracker,
+            fallbackModel,
+            summaryModel,
             trace,
             sessionId: config.session.id,
             timestamps,
@@ -552,5 +586,7 @@ export async function startAgent() {
     }
   }
 
-  ask();
+  if (!headless) {
+    ask();
+  }
 }

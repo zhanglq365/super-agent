@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 /**
@@ -57,22 +58,54 @@ export interface StepRecord extends StepUsage {
 
 export class UsageTracker {
   private steps: StepRecord[] = [];
-  private logPath?: string;
+  private logPathTemplate?: string;
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(logPath?: string) {
-    this.logPath = logPath;
-    if (logPath) mkdirSync(dirname(logPath), { recursive: true });
+    this.logPathTemplate = logPath;
+    if (logPath) mkdirSync(dirname(this.resolveLogPath()), { recursive: true });
+  }
+
+  /**
+   * 支持按日期自动轮转用量日志文件：
+   * - 若路径含 `{date}` 占位符，自动替换为当天 `YYYY-MM-DD`；
+   * - 若路径以 `today.jsonl` 结尾，兼容旧配置同时自动按天切分为 `YYYY-MM-DD.jsonl`；
+   * - 其余自定义固定路径原样保留。
+   */
+  resolveLogPath(now: Date = new Date()): string {
+    if (!this.logPathTemplate) return '';
+    const dateStr = now.toISOString().slice(0, 10);
+    if (this.logPathTemplate.includes('{date}')) {
+      return this.logPathTemplate.replaceAll('{date}', dateStr);
+    }
+    if (this.logPathTemplate.endsWith('today.jsonl')) {
+      return this.logPathTemplate.replace(/today\.jsonl$/, `${dateStr}.jsonl`);
+    }
+    return this.logPathTemplate;
   }
 
   record(model: string, usage: StepUsage): StepRecord {
     const cost = computeCost(model, usage);
-    const record: StepRecord = { ts: Date.now(), model, cost, ...usage };
+    const now = new Date();
+    const record: StepRecord = { ts: now.getTime(), model, cost, ...usage };
     this.steps.push(record);
 
-    if (this.logPath) {
-      appendFileSync(this.logPath, JSON.stringify(record) + '\n');
+    if (this.logPathTemplate) {
+      const targetPath = this.resolveLogPath(now);
+      // 串行异步追加写入：不阻塞事件循环，同时保证 JSONL 行序严格完整不交错
+      this.writeChain = this.writeChain
+        .then(async () => {
+          mkdirSync(dirname(targetPath), { recursive: true });
+          await appendFile(targetPath, JSON.stringify(record) + '\n', 'utf-8');
+        })
+        .catch(() => { /* 记账落盘失败不影响主对话链路 */ });
     }
     return record;
+  }
+
+  /** 等待所有在途异步用量日志刷盘完成（用于优雅停机） */
+  async flush(): Promise<void> {
+    await this.writeChain;
   }
 
   totals() {

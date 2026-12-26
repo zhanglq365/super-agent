@@ -11,6 +11,11 @@ import { SessionManager } from '../session/manager.js';
 import { agentLoop } from '../agent/loop.js';
 import { LocalTraceRecorder } from '../trace/recorder.js';
 import { logger, runWithLogContext } from '../observability/logger.js';
+import {
+  checkInputGuardrail,
+  redactSensitiveOutput,
+  type FinOpsGuard,
+} from '../security/guardrails.js';
 
 export interface ReadyCheckResult {
   ready: boolean;
@@ -19,10 +24,20 @@ export interface ReadyCheckResult {
 
 export interface AgentApiServerOptions {
   model: any;
+  /** 可选备用降级模型（主模型故障或触发 FinOps 软配额时自动切换） */
+  fallbackModel?: any;
+  /** 可选摘要专用低成本模型 */
+  summaryModel?: any;
   registry: ToolRegistry;
   buildSystem: (ctx?: SystemPromptBuildContext) => string;
   sessionManager?: SessionManager;
   tracker?: UsageTracker;
+  /** 可选 AI FinOps 限流与日度成本配额守卫 */
+  finOpsGuard?: FinOpsGuard;
+  /** 单次最大输入字符数（默认 32000） */
+  maxInputChars?: number;
+  /** 是否对 SSE 出站文本做敏感凭据脱敏（默认 true） */
+  redactOutput?: boolean;
   /** 可选 Bearer API Key；配置后所有 /api/v1/* 请求必须携带 Authorization: Bearer <apiKey> */
   apiKey?: string;
   /** Trace 输出目录（默认 .traces） */
@@ -56,6 +71,13 @@ export interface AgentApiRuntime {
   app: Hono;
   sessionManager: SessionManager;
   getActiveRunCount(): number;
+  /** 标记服务进入排水停机态：/readyz 立即返回 503，拒绝新 Run 请求 */
+  setDraining(draining: boolean): void;
+  /**
+   * 优雅停机排水（Graceful Drain）：
+   * 先停止接新流量，等待所有在途 Run 自然完成；若超出 timeoutMs 宽限期则强制取消剩余任务。
+   */
+  drain(timeoutMs?: number): Promise<{ drainedCleanly: boolean; remaining: number }>;
   cancelAllRuns(): void;
   listen(port: number, host?: string): ServerType;
 }
@@ -76,6 +98,14 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
   const startedAt = Date.now();
   const app = new Hono();
   const activeRuns = new Map<string, ActiveRun>();
+  let isDraining = false;
+  const drainWaiters: Array<() => void> = [];
+
+  const notifyDrainIfIdle = () => {
+    if (activeRuns.size === 0 && drainWaiters.length > 0) {
+      for (const resolve of drainWaiters.splice(0)) resolve();
+    }
+  };
 
   const sessionManager =
     options.sessionManager ??
@@ -97,6 +127,16 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
   });
 
   app.get('/readyz', async (c) => {
+    if (isDraining) {
+      return c.json(
+        {
+          status: 'draining',
+          activeRuns: activeRuns.size,
+          checks: { shutdown: { ok: false, detail: 'server is draining for shutdown' } },
+        },
+        503,
+      );
+    }
     const result: ReadyCheckResult = options.checkReady
       ? await options.checkReady()
       : {
@@ -131,6 +171,10 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
   // ── 3. 启动流式 Agent Run（SSE） ─────────────────────────────────────────
 
   app.post('/api/v1/sessions/:id/runs', async (c) => {
+    if (isDraining) {
+      return c.json({ error: 'Service Unavailable: server is shutting down' }, 503);
+    }
+
     const sessionId = c.req.param('id');
     let body: { input?: string; role?: Role; maxSteps?: number };
     try {
@@ -143,6 +187,28 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     if (!inputText) {
       return c.json({ error: 'Field "input" must be a non-empty string' }, 400);
     }
+
+    // 入站护栏校验（长度限制 + 注入告警）
+    const inputCheck = checkInputGuardrail(inputText, {
+      maxInputChars: options.maxInputChars,
+    });
+    if (!inputCheck.allowed) {
+      return c.json({ error: inputCheck.reason }, 400);
+    }
+    if (inputCheck.warnings.length > 0) {
+      logger.warn('guardrail.input_warning', { sessionId, warnings: inputCheck.warnings });
+    }
+
+    // AI FinOps 限流与日度预算检查
+    const finOpsDecision = options.finOpsGuard?.checkAndConsumeRequest(sessionId);
+    if (finOpsDecision && !finOpsDecision.allowed) {
+      logger.warn('finops.quota_rejected', { sessionId, reason: finOpsDecision.reason });
+      return c.json({ error: finOpsDecision.reason }, 429);
+    }
+    const runModel =
+      finOpsDecision?.degradeToFallback && options.fallbackModel
+        ? options.fallbackModel
+        : options.model;
 
     const runId = generateId('run');
     const ac = new AbortController();
@@ -253,14 +319,17 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
               );
 
               let stopReason: string = 'completed';
+              const shouldRedact = options.redactOutput ?? true;
               try {
                 await agentLoop(
-                  options.model,
+                  runModel,
                   session.toolScope,
                   session.messages,
                   system,
                   {
                     tracker: options.tracker,
+                    fallbackModel: options.fallbackModel,
+                    summaryModel: options.summaryModel,
                     trace,
                     maxSteps: body.maxSteps,
                     signal: ac.signal,
@@ -276,7 +345,8 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
                       if (ev.type === 'step-start') {
                         void emit('step.started', { step: ev.step, maxSteps: ev.maxSteps });
                       } else if (ev.type === 'text-delta') {
-                        void emit('text.delta', { text: ev.text });
+                        const safeText = shouldRedact ? redactSensitiveOutput(ev.text) : ev.text;
+                        void emit('text.delta', { text: safeText });
                       } else if (ev.type === 'tool-call') {
                         void emit('tool.called', {
                           toolCallId: ev.toolCallId,
@@ -284,14 +354,27 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
                           input: ev.input,
                         });
                       } else if (ev.type === 'tool-result') {
+                        const safeOutput =
+                          shouldRedact && typeof ev.output === 'string'
+                            ? redactSensitiveOutput(ev.output)
+                            : ev.output;
                         void emit('tool.completed', {
                           toolCallId: ev.toolCallId,
                           toolName: ev.toolName,
-                          output: ev.output,
+                          output: safeOutput,
                         });
                       } else if (ev.type === 'context-compacted') {
                         void emit('context.compacted', { report: ev.report });
+                      } else if (ev.type === 'model-fallback') {
+                        void emit('model.fallback', {
+                          fromModel: ev.fromModel,
+                          toModel: ev.toModel,
+                          reason: ev.reason,
+                        });
                       } else if (ev.type === 'step-finish') {
+                        if (ev.cost) {
+                          options.finOpsGuard?.recordCost(sessionId, ev.cost);
+                        }
                         void emit('step.finished', {
                           step: ev.step,
                           usage: ev.usage,
@@ -339,6 +422,7 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
         });
       } finally {
         activeRuns.delete(runId);
+        notifyDrainIfIdle();
       }
     });
   });
@@ -398,17 +482,43 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     return c.json({ ok: true, runId, approvalId: pending.approvalId, decision });
   });
 
+  const cancelAllRuns = () => {
+    for (const run of activeRuns.values()) {
+      run.pendingApproval?.resolve({ decision: 'deny', reason: '服务正在关闭' });
+      run.pendingApproval = undefined;
+      run.abortController.abort();
+    }
+  };
+
   return {
     app,
     sessionManager,
     getActiveRunCount: () => activeRuns.size,
-    cancelAllRuns: () => {
-      for (const run of activeRuns.values()) {
-        run.pendingApproval?.resolve({ decision: 'deny', reason: '服务正在关闭' });
-        run.pendingApproval = undefined;
-        run.abortController.abort();
-      }
+    setDraining: (draining: boolean) => {
+      isDraining = draining;
     },
+    drain: async (timeoutMs = 20_000) => {
+      isDraining = true;
+      if (activeRuns.size === 0) {
+        return { drainedCleanly: true, remaining: 0 };
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          resolve();
+        }, timeoutMs);
+        drainWaiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      const remaining = activeRuns.size;
+      if (remaining > 0) {
+        cancelAllRuns();
+        return { drainedCleanly: false, remaining };
+      }
+      return { drainedCleanly: true, remaining: 0 };
+    },
+    cancelAllRuns,
     listen: (port: number, host = '127.0.0.1') => {
       return serve({
         fetch: app.fetch,

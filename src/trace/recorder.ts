@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ModelMessage } from 'ai';
 import type { StepUsage } from '../usage/tracker.js';
@@ -318,4 +318,37 @@ export async function inspectTrace(filePath: string): Promise<string> {
 
   lines.push(`  Status: ${finished?.status ?? 'incomplete'} · Total Tokens: ${totalTokens}`);
   return lines.join('\n');
+}
+
+/**
+ * 按保留天数清理过期 Trace 文件，防止长期运行的生产容器被 `.traces/` 撑满磁盘。
+ */
+export async function pruneOldTraces(
+  directory: string = '.traces',
+  maxAgeDays: number = 14,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  const cutoff = nowMs - Math.max(1, maxAgeDays) * 24 * 60 * 60 * 1000;
+  let files: string[];
+  try {
+    files = await readdir(directory);
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const file of files) {
+    if (!file.endsWith('.jsonl')) continue;
+    const full = join(directory, file);
+    try {
+      const info = await stat(full);
+      if (info.mtimeMs < cutoff) {
+        await unlink(full);
+        removed++;
+      }
+    } catch {
+      // 忽略并发删除或权限异常
+    }
+  }
+  return removed;
 }

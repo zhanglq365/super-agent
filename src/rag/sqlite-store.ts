@@ -151,6 +151,10 @@ export class SqliteVectorStore {
     this.batchSize = options.batchSize ?? 10;
 
     this.db = new Database(dbPath);
+    // 生产并发加固：开启 WAL 日志模式（读写互不阻塞）与 5s 忙等待超时，防止并发下抛出 SQLITE_BUSY
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('busy_timeout = 5000');
     sqliteVec.load(this.db); // 加载 sqlite-vec 原生向量检索扩展
     this.createTables();
     this.ensureSchemaCompatibility();

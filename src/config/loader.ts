@@ -3,6 +3,36 @@ import { SuperAgentConfigSchema, type SuperAgentConfig } from './schema.js';
 
 export const CONFIG_FILE = 'super-agent.config.json';
 
+export type ConfigErrorCode = 'PARSE_ERROR' | 'VALIDATION_ERROR';
+
+export interface ConfigValidationIssue {
+  path: string;
+  message: string;
+}
+
+/**
+ * 配置加载与校验异常：
+ * 替代原先库函数内部的 process.exit(1)，让测试、AgentRuntime 与服务入口均可安全捕获处理。
+ */
+export class ConfigError extends Error {
+  readonly code: ConfigErrorCode;
+  readonly configPath: string;
+  readonly issues: ConfigValidationIssue[];
+
+  constructor(
+    code: ConfigErrorCode,
+    configPath: string,
+    message: string,
+    issues: ConfigValidationIssue[] = [],
+  ) {
+    super(message);
+    this.name = 'ConfigError';
+    this.code = code;
+    this.configPath = configPath;
+    this.issues = issues;
+  }
+}
+
 const ENV_VAR_RE = /\$\{([A-Z_][A-Z0-9_]*)\}/g;
 
 function substituteEnvVars(obj: unknown): unknown {
@@ -38,19 +68,25 @@ export function loadConfig(path = CONFIG_FILE): SuperAgentConfig {
   try {
     raw = JSON.parse(fs.readFileSync(path, 'utf-8'));
   } catch (err) {
-    console.error(`  ✗ 解析 ${path} 失败: ${(err as Error).message}`);
-    process.exit(1);
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ConfigError('PARSE_ERROR', path, `解析 ${path} 失败: ${detail}`);
   }
 
   const substituted = substituteEnvVars(raw);
 
   const result = SuperAgentConfigSchema.safeParse(substituted);
   if (!result.success) {
-    console.error('  ✗ 配置文件校验失败:');
-    for (const issue of result.error.issues) {
-      console.error(`    ${issue.path.join('.')}: ${issue.message}`);
-    }
-    process.exit(1);
+    const issues: ConfigValidationIssue[] = result.error.issues.map(issue => ({
+      path: issue.path.join('.'),
+      message: issue.message,
+    }));
+    const summary = issues.map(i => `${i.path || '(root)'}: ${i.message}`).join('; ');
+    throw new ConfigError(
+      'VALIDATION_ERROR',
+      path,
+      `配置文件 ${path} 校验失败: ${summary}`,
+      issues,
+    );
   }
 
   console.log(`  ✓ 已加载 ${path}`);

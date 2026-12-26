@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ModelMessage } from 'ai';
 import { SessionStore } from '../src/session/store.js';
-import { loadConfig } from '../src/config/loader.js';
+import { ConfigError, loadConfig } from '../src/config/loader.js';
 import { SuperAgentConfigSchema } from '../src/config/schema.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { allTools } from '../src/tools/index.js';
@@ -80,6 +80,43 @@ describe('会话持久化、配置校验与权限 Hook 管线测试', () => {
       } finally {
         delete process.env.TEST_SA_API_KEY;
       }
+    });
+  });
+
+  it('loadConfig 遇到非法 JSON 或 Schema 校验失败时抛出可捕获的 ConfigError 而非退出进程', () => {
+    withTempDir((tmpDir) => {
+      // 1. 非法 JSON -> PARSE_ERROR
+      const brokenPath = path.join(tmpDir, 'broken.json');
+      fs.writeFileSync(brokenPath, '{ invalid json');
+      assert.throws(
+        () => loadConfig(brokenPath),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, 'PARSE_ERROR');
+          assert.equal(err.configPath, brokenPath);
+          return true;
+        },
+      );
+
+      // 2. Schema 校验失败 -> VALIDATION_ERROR + issues
+      const invalidSchemaPath = path.join(tmpDir, 'invalid.json');
+      fs.writeFileSync(
+        invalidSchemaPath,
+        JSON.stringify({
+          security: { defaultRole: 'superadmin' },
+          finops: { maxInputChars: 10 },
+        }),
+      );
+      assert.throws(
+        () => loadConfig(invalidSchemaPath),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfigError);
+          assert.equal(err.code, 'VALIDATION_ERROR');
+          assert.ok(err.issues.some(i => i.path === 'security.defaultRole'));
+          assert.ok(err.issues.some(i => i.path === 'finops.maxInputChars'));
+          return true;
+        },
+      );
     });
   });
 

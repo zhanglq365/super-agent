@@ -12,8 +12,11 @@ import {
   deferredTools,
   sessionContext,
 } from '../src/context/prompt-builder.js';
-import { findSafeSplitIndex, microcompact, summarize } from '../src/context/compressor.js';
+import { estimateTokens, findSafeSplitIndex, microcompact, summarize } from '../src/context/compressor.js';
+import { estimateMessageTokens } from '../src/context/defense.js';
+import { buildContextSnapshot } from '../src/context/view.js';
 import { ContextGuard } from '../src/context/guard.js';
+import { debugCommands } from '../src/commands/debug.js';
 import { textToolResultOutput, toolResultOutputToText } from '../src/context/tool-result-output.js';
 import { SkillLoader } from '../src/skills/loader.js';
 import { SessionStore } from '../src/session/store.js';
@@ -363,5 +366,109 @@ describe('上下文生命周期闭环与 KV-Cache 稳定性测试 (Step 3)', () 
     const guestScope = catalog.createScope({ role: 'guest' });
     const guestMatches = guestScope.searchTools('github issue');
     assert.equal(guestMatches.length, 0);
+  });
+
+  it('Token 估算口径全局一致，ContextGuard.forceCompact 与 debug defend 原地生效', async () => {
+    const msgs: ModelMessage[] = [
+      { role: 'user', content: '请帮我分析这份生产日志并定位根因' },
+      { role: 'assistant', content: '好的，我先读取日志文件。' },
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            toolCallId: 'c1',
+            toolName: 'read_file',
+            output: textToolResultOutput('log line '.repeat(400)),
+          },
+        ],
+      },
+    ];
+
+    // 1. 三处 Token 估算口径完全统一
+    const fromDefense = estimateMessageTokens(msgs);
+    const fromCompressor = estimateTokens(msgs);
+    const snapshot = buildContextSnapshot({
+      modelName: 'test',
+      modelId: 'test',
+      windowTokens: 200_000,
+      systemPromptChars: 100,
+      toolDescriptionChars: 100,
+      memoryChars: 0,
+      skillsChars: 0,
+      messages: msgs,
+    });
+    const fromView = snapshot.slices.find(s => s.name === 'Messages')!.tokens;
+    assert.equal(fromDefense, fromCompressor);
+    assert.equal(fromDefense, fromView);
+
+    // 2. debug defend 命令通过 ContextGuard.pruneLocal 原地修改外层数组引用
+    const externalMsgs: ModelMessage[] = [];
+    const timestamps = new Map<number, number>();
+    const oldTs = Date.now() - 15 * 60 * 1000;
+    for (let i = 0; i < 4; i++) {
+      const idx = externalMsgs.length;
+      externalMsgs.push({ role: 'user', content: `轮次 ${i}` });
+      timestamps.set(idx, oldTs);
+      externalMsgs.push({
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            toolCallId: `tc-${i}`,
+            toolName: 'read_file',
+            output: textToolResultOutput('payload '.repeat(300)),
+          },
+        ],
+      });
+      timestamps.set(idx + 1, oldTs);
+    }
+    const beforeTokens = estimateMessageTokens(externalMsgs);
+    const defendHandler = debugCommands[1];
+    const handled = defendHandler('defend', {
+      messages: externalMsgs,
+      timestamps,
+      contextGuard: new ContextGuard(),
+    } as any);
+    assert.equal(handled, true);
+    assert.ok(
+      estimateMessageTokens(externalMsgs) < beforeTokens,
+      'defend 命令必须原地缩减外层 messages 数组，而非只改写局部 ctx.messages 引用',
+    );
+
+    // 3. ContextGuard.forceCompact 无视高水位，原地折叠消息并更新内部摘要与 timestamps
+    const compactMsgs: ModelMessage[] = [
+      { role: 'user', content: '第一步：排查网关超时' },
+      { role: 'assistant', content: '已检查超时配置为 30s。' },
+      { role: 'user', content: '第二步：检查数据库慢查询' },
+      { role: 'assistant', content: '发现 orders 表缺少索引。' },
+      { role: 'user', content: '第三步：给出修复方案' },
+      { role: 'assistant', content: '建议添加联合索引。' },
+    ];
+    const compactTs = new Map<number, number>(compactMsgs.map((_, i) => [i, 1000 + i * 100]));
+    const summaryModel = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        content: [{ type: 'text' as const, text: '## 用户意图\n排查网关超时与慢查询' }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: {
+          inputTokens: { total: 50, noCache: 50, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 20, text: 20, reasoning: 0 },
+        },
+        warnings: [],
+      }),
+    });
+
+    const guard = new ContextGuard({ windowTokens: 200_000 });
+    const report = await guard.forceCompact({
+      model: summaryModel,
+      messages: compactMsgs,
+      timestamps: compactTs,
+      keepRecentMessages: 2,
+    });
+    assert.equal(report.action, 'summarized');
+    assert.equal(report.compressedCount, 4);
+    assert.match(guard.getSummary(), /排查网关超时与慢查询/);
+    assert.equal(compactMsgs.length, 4); // [summary user, bridge assistant, kept user, kept assistant]
+    assert.equal(compactTs.size, compactMsgs.length);
   });
 });

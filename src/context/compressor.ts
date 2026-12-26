@@ -1,26 +1,8 @@
 import { generateText, type ModelMessage } from 'ai';
+import { estimateMessageTokens } from './defense.js';
 import { textToolResultOutput, toolResultOutputToText } from './tool-result-output.js';
 
-/** Estimate token count: ~4 chars per token for mixed Chinese/English. */
-function estimateTokens(messages: ModelMessage[]): number {
-  let chars = 0;
-  for (const msg of messages) {
-    if (typeof msg.content === 'string') {
-      chars += msg.content.length;
-    } else if (Array.isArray(msg.content)) {
-      for (const part of msg.content as any[]) {
-        if ('text' in part && typeof part.text === 'string') {
-          chars += part.text.length;
-        } else if ('output' in part && part.output) {
-          chars += toolResultOutputToText(part.output).length;
-        } else if ('input' in part) {
-          chars += JSON.stringify(part.input)?.length ?? 0;
-        }
-      }
-    }
-  }
-  return Math.ceil(chars / 4);
-}
+const estimateTokens = estimateMessageTokens;
 
 // ── Layer 1: Microcompact（零模型成本替换过期大输出） ────────────────────────────
 

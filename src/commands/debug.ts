@@ -1,5 +1,6 @@
 import { setCacheEnabled } from '../mock-model.js';
-import { estimateMessageTokens, applyDefense } from '../context/defense.js';
+import { estimateMessageTokens } from '../context/defense.js';
+import { ContextGuard } from '../context/guard.js';
 import type { CommandHandler } from './index.js';
 
 export const debugCommands: CommandHandler[] = [
@@ -26,13 +27,18 @@ export const debugCommands: CommandHandler[] = [
 
   (cmd, ctx) => {
     if (cmd !== '执行防线' && cmd !== 'defend') return false;
-    console.log('\n--- 执行三层防线 ---');
-    const before = estimateMessageTokens(ctx.messages);
-    const def = applyDefense(ctx.messages, ctx.timestamps);
-    ctx.messages = def.messages;
-    console.log(`  [Layer 2] 截断: ${def.truncated} 条, 预算清理: ${def.compacted} 条`);
-    console.log(`  [Layer 3] 软修剪: ${def.softPruned}, 硬清除: ${def.hardPruned}`);
-    console.log(`  [结果] ~${before} → ~${def.tokenEstimate} tokens (节省 ${before - def.tokenEstimate})\n`);
+    console.log('\n--- 执行上下文防线 ---');
+    const guard = ctx.contextGuard ?? new ContextGuard();
+    // 原地修改 ctx.messages（修复此前 ctx.messages = def.messages 丢失外部数组引用的 Bug）
+    const report = guard.pruneLocal({
+      messages: ctx.messages,
+      timestamps: ctx.timestamps,
+    });
+    console.log(`  [Stage 0] 尾部超大结果截断: ${report.singleTruncated} 条`);
+    console.log(`  [Local] TTL 修剪: ${report.ttlPruned} 条, Microcompact 清理: ${report.microCleared} 条`);
+    console.log(
+      `  [结果] ~${report.beforeTokens} → ~${report.afterTokens} tokens (节省 ${report.beforeTokens - report.afterTokens})\n`,
+    );
     return true;
   },
 

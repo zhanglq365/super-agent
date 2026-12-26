@@ -6,6 +6,7 @@
  */
 import type { ModelMessage } from 'ai';
 import type { UsageTracker } from '../usage/tracker.js';
+import { estimateCharsTokens, estimateMessageTokens } from './defense.js';
 
 export interface ContextSlice {
   name: string;
@@ -144,39 +145,13 @@ export interface BuildSnapshotInput {
   autocompactBufferTokens?: number;
 }
 
-const CHARS_PER_TOKEN = 3.5;
-function approxTokensFromChars(chars: number): number {
-  return Math.ceil(chars / CHARS_PER_TOKEN);
-}
-
-function approxMessageTokens(messages: ModelMessage[]): number {
-  let chars = 0;
-  for (const m of messages) {
-    if (typeof m.content === 'string') chars += m.content.length;
-    else if (Array.isArray(m.content)) {
-      for (const part of m.content as any[]) {
-        if (part.type === 'text') chars += (part.text || '').length;
-        else if (part.type === 'tool-call') chars += JSON.stringify(part.input || {}).length + 80;
-        else if (part.type === 'tool-result') {
-          const out = part.output;
-          if (typeof out === 'string') chars += out.length;
-          else if (out?.value) chars += String(out.value).length;
-          else chars += JSON.stringify(out || {}).length;
-          chars += 80;
-        }
-      }
-    }
-  }
-  return approxTokensFromChars(chars);
-}
-
 export function buildContextSnapshot(input: BuildSnapshotInput): ContextSnapshot {
   const slices: ContextSlice[] = [
-    { name: 'System prompt', tokens: approxTokensFromChars(input.systemPromptChars), color: COLORS.system, icon: '◆' },
-    { name: 'System tools', tokens: approxTokensFromChars(input.toolDescriptionChars), color: COLORS.tools, icon: '◇' },
-    { name: 'Memory', tokens: approxTokensFromChars(input.memoryChars), color: COLORS.memory, icon: '◈' },
-    { name: 'Skills', tokens: approxTokensFromChars(input.skillsChars), color: COLORS.skills, icon: '◉' },
-    { name: 'Messages', tokens: approxMessageTokens(input.messages), color: COLORS.messages, icon: '◎' },
+    { name: 'System prompt', tokens: estimateCharsTokens(input.systemPromptChars), color: COLORS.system, icon: '◆' },
+    { name: 'System tools', tokens: estimateCharsTokens(input.toolDescriptionChars), color: COLORS.tools, icon: '◇' },
+    { name: 'Memory', tokens: estimateCharsTokens(input.memoryChars), color: COLORS.memory, icon: '◈' },
+    { name: 'Skills', tokens: estimateCharsTokens(input.skillsChars), color: COLORS.skills, icon: '◉' },
+    { name: 'Messages', tokens: estimateMessageTokens(input.messages), color: COLORS.messages, icon: '◎' },
   ];
   const usedTokens = slices.reduce((a, s) => a + s.tokens, 0);
   return {

@@ -1,6 +1,5 @@
 import { buildContextSnapshot, renderContextView, renderUsageView } from '../context/view.js';
-import { estimateMessageTokens } from '../context/defense.js';
-import { microcompact, summarize } from '../context/compressor.js';
+import { ContextGuard } from '../context/guard.js';
 import type { CommandHandler } from './index.js';
 
 export const contextCommands: CommandHandler[] = [
@@ -37,32 +36,30 @@ export const contextCommands: CommandHandler[] = [
     return true;
   },
 
-  // 手动触发一次完整的“两段式压缩”：先 microcompact 清理旧工具大输出，再无阈值执行 LLM 结构化摘要并落盘检查点
+  // 手动触发一次完整的“两段式压缩”：统一由 ContextGuard 执行，同步更新摘要、timestamps 与检查点
   (cmd, ctx) => {
     if (cmd !== '/compact' && cmd !== 'compact') return false;
-    const beforeTokens = estimateMessageTokens(ctx.messages);
     const beforeCount = ctx.messages.length;
+    const guard = ctx.contextGuard ?? new ContextGuard();
 
-    const micro = microcompact(ctx.messages);
-    ctx.messages.splice(0, ctx.messages.length, ...micro.messages);
-
-    summarize(ctx.model, ctx.messages, {
-      existingSummary: ctx.contextGuard?.getSummary() || undefined,
-      tokenThreshold: 0,
-      keepRecentMessages: 4,
-    }).then((comp) => {
-      if (comp.compressedCount > 0) {
-        ctx.messages.splice(0, ctx.messages.length, ...comp.messages);
-        ctx.sessionStore.appendCompaction(comp.summary, [...ctx.messages]);
-      }
-      const afterTokens = estimateMessageTokens(ctx.messages);
-      console.log(
-        `\n[compact] 消息: ${beforeCount} → ${ctx.messages.length} 条 | ` +
-          `清理旧工具结果: ${micro.cleared} 条 | 摘要折叠: ${comp.compressedCount} 条 | ` +
-          `Token: ~${beforeTokens} → ~${afterTokens}\n`,
-      );
-      ctx.ask();
-    });
+    guard
+      .forceCompact({
+        model: ctx.model,
+        messages: ctx.messages,
+        timestamps: ctx.timestamps,
+        keepRecentMessages: 4,
+      })
+      .then((report) => {
+        if (report.compressedCount > 0 && report.summary && report.keptMessages) {
+          ctx.sessionStore.appendCompaction(report.summary, report.keptMessages);
+        }
+        console.log(
+          `\n[compact] 消息: ${beforeCount} → ${ctx.messages.length} 条 | ` +
+            `清理旧工具结果: ${report.microCleared} 条 | 摘要折叠: ${report.compressedCount} 条 | ` +
+            `Token: ~${report.beforeTokens} → ~${report.afterTokens}\n`,
+        );
+        ctx.ask();
+      });
 
     return 'async';
   },

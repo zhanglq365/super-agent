@@ -1,6 +1,11 @@
 import type { ModelMessage } from 'ai';
 import type { StepUsage } from '../usage/tracker.js';
-import { TokenTracker, estimateMessageTokens, ttlPrune } from './defense.js';
+import {
+  TokenTracker,
+  estimateCharsTokens,
+  estimateMessageTokens,
+  ttlPrune,
+} from './defense.js';
 import { microcompact, summarize } from './compressor.js';
 import { textToolResultOutput, toolResultOutputToText } from './tool-result-output.js';
 
@@ -44,8 +49,7 @@ export interface ContextGuardReport {
 }
 
 function estimatePromptTokens(system: string, messages: ModelMessage[]): number {
-  const sysTokens = Math.ceil((system.length / 4) * 1.2);
-  return sysTokens + estimateMessageTokens(messages);
+  return estimateCharsTokens(system.length) + estimateMessageTokens(messages);
 }
 
 /**
@@ -113,6 +117,77 @@ export class ContextGuard {
     return this.config;
   }
 
+  /**
+   * 仅执行零模型成本的本地瘦身（原地修改 messages）：
+   * 尾部单条超大结果截断 + TTL 修剪 + Microcompact，适用于调试命令或主动释放旧工具输出。
+   */
+  pruneLocal(params: {
+    messages: ModelMessage[];
+    system?: string;
+    timestamps?: Map<number, number>;
+  }): ContextGuardReport {
+    const { messages, system = '', timestamps } = params;
+    const beforeTokens = estimatePromptTokens(system, messages);
+    const singleTruncated = capRecentOversizedToolResult(
+      messages,
+      this.config.maxSingleToolResultChars,
+    );
+    const { ttlPruned, microCleared } = this.applyLocalPruneInPlace(messages, timestamps);
+    const afterTokens = estimatePromptTokens(system, messages);
+
+    return {
+      action: ttlPruned > 0 || microCleared > 0 ? 'microcompacted' : 'none',
+      beforeTokens,
+      afterTokens,
+      singleTruncated,
+      microCleared,
+      ttlPruned,
+      compressedCount: 0,
+    };
+  }
+
+  /**
+   * 强制执行一次完整的两段式压缩（原地修改 messages，同步更新内部摘要、timestamps 与 TokenTracker）：
+   * 供 `/compact` 等显式压缩指令调用，无视水位阈值。
+   */
+  async forceCompact(params: {
+    model: any;
+    messages: ModelMessage[];
+    system?: string;
+    timestamps?: Map<number, number>;
+    keepRecentMessages?: number;
+    signal?: AbortSignal;
+  }): Promise<ContextGuardReport> {
+    const {
+      model,
+      messages,
+      system = '',
+      timestamps,
+      keepRecentMessages = this.config.keepRecentMessages,
+      signal,
+    } = params;
+
+    const beforeTokens = estimatePromptTokens(system, messages);
+    const singleTruncated = capRecentOversizedToolResult(
+      messages,
+      this.config.maxSingleToolResultChars,
+    );
+    const { ttlPruned, microCleared } = this.applyLocalPruneInPlace(messages, timestamps);
+
+    return this.applySummarizeInPlace({
+      model,
+      messages,
+      system,
+      timestamps,
+      keepRecentMessages,
+      signal,
+      beforeTokens,
+      singleTruncated,
+      microCleared,
+      ttlPruned,
+    });
+  }
+
   async beforeStep(params: {
     model: any;
     messages: ModelMessage[];
@@ -149,6 +224,41 @@ export class ContextGuard {
     }
 
     // 【软水位 >= 60%】先执行零模型成本的本地瘦身：TTL 修剪 + Microcompact（仅替换旧工具大输出）
+    const { ttlPruned, microCleared } = this.applyLocalPruneInPlace(messages, timestamps);
+    const afterMicroTokens = estimatePromptTokens(system, messages);
+
+    // 若软水位清理后已低于硬水位，无需额外花钱调用 LLM 做摘要
+    if (afterMicroTokens < hardLimit) {
+      return {
+        action: ttlPruned > 0 || microCleared > 0 ? 'microcompacted' : 'none',
+        beforeTokens,
+        afterTokens: afterMicroTokens,
+        singleTruncated,
+        microCleared,
+        ttlPruned,
+        compressedCount: 0,
+      };
+    }
+
+    // 【硬水位 >= 75%】调用 LLM 将早期对话折叠为结构化摘要；tokenThreshold 传 0 是因为外层已做过水位判断
+    return this.applySummarizeInPlace({
+      model,
+      messages,
+      system,
+      timestamps,
+      keepRecentMessages: this.config.keepRecentMessages,
+      signal,
+      beforeTokens,
+      singleTruncated,
+      microCleared,
+      ttlPruned,
+    });
+  }
+
+  private applyLocalPruneInPlace(
+    messages: ModelMessage[],
+    timestamps?: Map<number, number>,
+  ): { ttlPruned: number; microCleared: number } {
     let working = messages;
     let ttlPruned = 0;
 
@@ -167,26 +277,38 @@ export class ContextGuard {
       messages.splice(0, messages.length, ...working);
     }
 
-    const afterMicroTokens = estimatePromptTokens(system, messages);
+    return { ttlPruned, microCleared: micro.cleared };
+  }
 
-    // 若软水位清理后已低于硬水位，无需额外花钱调用 LLM 做摘要
-    if (afterMicroTokens < hardLimit) {
-      return {
-        action: ttlPruned > 0 || micro.cleared > 0 ? 'microcompacted' : 'none',
-        beforeTokens,
-        afterTokens: afterMicroTokens,
-        singleTruncated,
-        microCleared: micro.cleared,
-        ttlPruned,
-        compressedCount: 0,
-      };
-    }
+  private async applySummarizeInPlace(params: {
+    model: any;
+    messages: ModelMessage[];
+    system: string;
+    timestamps?: Map<number, number>;
+    keepRecentMessages: number;
+    signal?: AbortSignal;
+    beforeTokens: number;
+    singleTruncated: number;
+    microCleared: number;
+    ttlPruned: number;
+  }): Promise<ContextGuardReport> {
+    const {
+      model,
+      messages,
+      system,
+      timestamps,
+      keepRecentMessages,
+      signal,
+      beforeTokens,
+      singleTruncated,
+      microCleared,
+      ttlPruned,
+    } = params;
 
-    // 【硬水位 >= 75%】调用 LLM 将早期对话折叠为结构化摘要；tokenThreshold 传 0 是因为外层已做过水位判断
     const comp = await summarize(model, messages, {
       existingSummary: this.lastSummary || undefined,
       tokenThreshold: 0,
-      keepRecentMessages: this.config.keepRecentMessages,
+      keepRecentMessages,
       signal,
     });
 
@@ -222,7 +344,7 @@ export class ContextGuard {
         beforeTokens,
         afterTokens: afterSumTokens,
         singleTruncated,
-        microCleared: micro.cleared,
+        microCleared,
         ttlPruned,
         compressedCount: comp.compressedCount,
         summary: comp.summary,
@@ -231,11 +353,11 @@ export class ContextGuard {
     }
 
     return {
-      action: ttlPruned > 0 || micro.cleared > 0 ? 'microcompacted' : 'none',
+      action: ttlPruned > 0 || microCleared > 0 ? 'microcompacted' : 'none',
       beforeTokens,
-      afterTokens: afterMicroTokens,
+      afterTokens: estimatePromptTokens(system, messages),
       singleTruncated,
-      microCleared: micro.cleared,
+      microCleared,
       ttlPruned,
       compressedCount: 0,
     };

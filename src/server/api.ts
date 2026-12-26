@@ -120,6 +120,13 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
   const startedAt = Date.now();
   const app = new Hono();
   const activeRuns = new Map<string, ActiveRun>();
+  const runCounters = {
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    rejected: 0,
+    rate_limited: 0,
+  };
   let isDraining = false;
   const drainWaiters: Array<() => void> = [];
 
@@ -195,6 +202,90 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     );
   });
 
+  app.get('/metrics', (c) => {
+    if (apiKey) {
+      const auth = c.req.header('authorization') || '';
+      if (!verifyBearerToken(auth, apiKey)) {
+        return c.json({ error: 'Unauthorized: missing or invalid Bearer token' }, 401);
+      }
+    }
+
+    const usage = options.tracker?.totals();
+    const mem = process.memoryUsage();
+    const uptimeSeconds = (Date.now() - startedAt) / 1000;
+
+    if (c.req.query('format') === 'json') {
+      return c.json({
+        uptimeSeconds,
+        draining: isDraining,
+        activeRuns: activeRuns.size,
+        activeSessions: sessionManager.sessionCount,
+        runs: { ...runCounters },
+        llm: usage
+          ? {
+              steps: usage.steps,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              cacheReadTokens: usage.cacheReadTokens,
+              cacheWriteTokens: usage.cacheWriteTokens,
+              costUsd: usage.cost,
+            }
+          : null,
+        memory: {
+          rssBytes: mem.rss,
+          heapUsedBytes: mem.heapUsed,
+        },
+      });
+    }
+
+    const lines = [
+      '# HELP super_agent_uptime_seconds Process uptime in seconds.',
+      '# TYPE super_agent_uptime_seconds gauge',
+      `super_agent_uptime_seconds ${uptimeSeconds.toFixed(3)}`,
+      '# HELP super_agent_active_runs Current in-flight agent runs.',
+      '# TYPE super_agent_active_runs gauge',
+      `super_agent_active_runs ${activeRuns.size}`,
+      '# HELP super_agent_sessions_active Current active sessions in memory.',
+      '# TYPE super_agent_sessions_active gauge',
+      `super_agent_sessions_active ${sessionManager.sessionCount}`,
+      '# HELP super_agent_runs_total Total agent runs partitioned by terminal status.',
+      '# TYPE super_agent_runs_total counter',
+      `super_agent_runs_total{status="completed"} ${runCounters.completed}`,
+      `super_agent_runs_total{status="failed"} ${runCounters.failed}`,
+      `super_agent_runs_total{status="cancelled"} ${runCounters.cancelled}`,
+      `super_agent_runs_total{status="rejected"} ${runCounters.rejected}`,
+      `super_agent_runs_total{status="rate_limited"} ${runCounters.rate_limited}`,
+      '# HELP super_agent_llm_steps_total Total LLM steps recorded.',
+      '# TYPE super_agent_llm_steps_total counter',
+      `super_agent_llm_steps_total ${usage?.steps ?? 0}`,
+      '# HELP super_agent_llm_input_tokens_total Total non-cached input tokens.',
+      '# TYPE super_agent_llm_input_tokens_total counter',
+      `super_agent_llm_input_tokens_total ${usage?.inputTokens ?? 0}`,
+      '# HELP super_agent_llm_output_tokens_total Total output tokens.',
+      '# TYPE super_agent_llm_output_tokens_total counter',
+      `super_agent_llm_output_tokens_total ${usage?.outputTokens ?? 0}`,
+      '# HELP super_agent_llm_cache_read_tokens_total Total prompt cache read tokens.',
+      '# TYPE super_agent_llm_cache_read_tokens_total counter',
+      `super_agent_llm_cache_read_tokens_total ${usage?.cacheReadTokens ?? 0}`,
+      '# HELP super_agent_llm_cache_write_tokens_total Total prompt cache write tokens.',
+      '# TYPE super_agent_llm_cache_write_tokens_total counter',
+      `super_agent_llm_cache_write_tokens_total ${usage?.cacheWriteTokens ?? 0}`,
+      '# HELP super_agent_llm_cost_usd_total Cumulative estimated LLM cost in USD.',
+      '# TYPE super_agent_llm_cost_usd_total counter',
+      `super_agent_llm_cost_usd_total ${(usage?.cost ?? 0).toFixed(6)}`,
+      '# HELP super_agent_memory_rss_bytes Resident set size in bytes.',
+      '# TYPE super_agent_memory_rss_bytes gauge',
+      `super_agent_memory_rss_bytes ${mem.rss}`,
+      '# HELP super_agent_memory_heap_used_bytes V8 heap used in bytes.',
+      '# TYPE super_agent_memory_heap_used_bytes gauge',
+      `super_agent_memory_heap_used_bytes ${mem.heapUsed}`,
+      '',
+    ];
+    return c.text(lines.join('\n'), 200, {
+      'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+    });
+  });
+
   // ── 2. 安全中间件：CORS 白名单 + 请求体大小上限 + Bearer 常量时间鉴权 ───
 
   const corsOrigins = options.corsOrigins ?? [];
@@ -264,6 +355,11 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     // 统一经由 TurnRunner 做入站护栏与 FinOps 限流校验
     const preflight = turnRunner.checkPreflight(sessionId, inputText);
     if (!preflight.allowed) {
+      if (preflight.httpStatus === 429) {
+        runCounters.rate_limited++;
+      } else {
+        runCounters.rejected++;
+      }
       return c.json({ error: preflight.reason }, preflight.httpStatus ?? 400);
     }
 
@@ -389,15 +485,18 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
         });
 
         if (result.status === 'cancelled') {
+          runCounters.cancelled++;
           logger.info('run.finished', { status: 'cancelled', stopReason: result.stopReason });
           await emit('run.cancelled', {
             reason: result.stopReason || 'aborted',
             traceId: result.traceId,
           });
         } else if (result.status === 'failed') {
+          runCounters.failed++;
           logger.error('run.failed', { error: result.error, aborted: false });
           await emit('run.failed', { error: result.error, traceId: result.traceId });
         } else {
+          runCounters.completed++;
           logger.info('run.finished', { status: 'completed', stopReason: result.stopReason });
           await emit('run.completed', {
             reason: result.stopReason || 'completed',

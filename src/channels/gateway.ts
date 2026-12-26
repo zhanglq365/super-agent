@@ -4,6 +4,7 @@ import type { SystemPromptBuildContext } from '../agents/spawn.js';
 import type { Role } from '../security/roles.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import { SessionManager } from '../session/manager.js';
+import { logger } from '../observability/logger.js';
 import { createTurnRunner, type TurnRunner } from '../runtime/turn-runner.js';
 
 export interface GatewayOptions {
@@ -70,10 +71,10 @@ export class ChannelGateway {
     for (const [name, ch] of this.channels) {
       try {
         await ch.start();
-        if (!this.options.silent) console.log(`  [gateway] ✓ ${name} 已启动`);
+        if (!this.options.silent) logger.info('channel.started', { channel: name });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`  [gateway] ✗ ${name} 启动失败: ${msg}`);
+        logger.error('channel.start_failed', { channel: name, error: msg });
       }
     }
   }
@@ -124,14 +125,19 @@ export class ChannelGateway {
   async dispatchMessage(channelName: string, msg: IncomingMessage): Promise<boolean> {
     if (this.isDuplicate(channelName, msg.messageId)) {
       if (!this.options.silent) {
-        console.log(`  [${channelName}] 忽略重复投递消息: ${msg.messageId}`);
+        logger.debug('channel.duplicate_dropped', { channel: channelName, messageId: msg.messageId });
       }
       return false;
     }
 
     const sessionKey = `${channelName}:${msg.channelId}:${msg.senderId}`;
     if (!this.options.silent) {
-      console.log(`\n  [${channelName}] ${msg.senderName}: ${msg.text}`);
+      logger.info('channel.message_received', {
+        channel: channelName,
+        sessionId: sessionKey,
+        senderName: msg.senderName,
+        textLength: msg.text.length,
+      });
     }
 
     const result = await this.turnRunner.runTurn({
@@ -144,7 +150,12 @@ export class ChannelGateway {
     });
 
     if (result.status === 'failed' || result.status === 'rejected' || result.status === 'rate_limited') {
-      console.error(`  [${channelName}] 会话 ${sessionKey} 处理失败: ${result.error || result.status}`);
+      logger.error('channel.turn_failed', {
+        channel: channelName,
+        sessionId: sessionKey,
+        status: result.status,
+        error: result.error,
+      });
       return false;
     }
 
@@ -158,9 +169,11 @@ export class ChannelGateway {
         };
         await channel.send(outgoing);
         if (!this.options.silent) {
-          console.log(
-            `  [${channelName}] → ${result.replyText.slice(0, 80)}${result.replyText.length > 80 ? '...' : ''}`,
-          );
+          logger.info('channel.reply_sent', {
+            channel: channelName,
+            sessionId: sessionKey,
+            replyLength: result.replyText.length,
+          });
         }
       }
     }

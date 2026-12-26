@@ -1,4 +1,5 @@
 import { HookPipeline } from './hooks.js';
+import { logger } from '../observability/logger.js';
 import { canUseTool, type Role } from './roles.js';
 import { classifyBashCommand } from './bash-classifier.js';
 import {
@@ -54,7 +55,7 @@ export class ToolSecurityPolicy {
       this.hookPipeline.registerPre('audit-log', (toolName, input) => {
         if (toolName === 'write_file' || toolName === 'edit_file') {
           const target = (input as any)?.path || 'unknown';
-          console.log(`  [audit] 文件写入操作: ${toolName} → ${target}`);
+          logger.info('security.file_write_audit', { toolName, path: target });
         }
         return { action: 'allow' };
       });
@@ -114,7 +115,7 @@ export class ToolSecurityPolicy {
         if (this.requireApproval || ctx.approvalProvider) {
           approvalReason = `中危 Shell 命令 (${risk.reason}): ${command}`;
         } else {
-          console.log(`  [安全] ⚠ ${risk.reason}: ${command}`);
+          logger.warn('security.bash_moderate', { reason: risk.reason, command });
         }
       }
     }

@@ -304,3 +304,71 @@ test('Agent Evals 基准测试套件：全部 10 条离线用例 100% 通过', a
   assert.equal(report.passRate, 1);
   assert.ok(report.cacheHitRate > 0);
 });
+
+test('P2-2 可观测性：/metrics 鉴权保护、Prometheus 与 JSON 指标输出、/readyz 真实依赖探活', async () => {
+  await withTempDir(async (dir) => {
+    const registry = new ToolRegistry();
+    const model = createScriptedModel([{ type: 'text', text: 'ok' }]);
+    let dbHealthy = true;
+
+    const api = createAgentApiServer({
+      model,
+      registry,
+      buildSystem: () => 'test',
+      apiKey: 'metrics-secret',
+      baseDir: dir,
+      traceDir: join(dir, 'traces'),
+      persistSessions: false,
+      checkReady: () => ({
+        ready: dbHealthy,
+        checks: {
+          model: { ok: true },
+          rag: { ok: dbHealthy, detail: dbHealthy ? '0 chunks' : 'database closed' },
+        },
+      }),
+    });
+
+    // 1. /metrics 在配置 apiKey 时强制 Bearer 鉴权
+    const unauthMetrics = await api.app.request('/metrics');
+    assert.equal(unauthMetrics.status, 401);
+
+    // 2. 跑一次成功请求后校验 Prometheus 指标计数
+    const runResp = await api.app.request('/api/v1/sessions/m1/runs', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer metrics-secret',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ input: 'hello' }),
+    });
+    assert.equal(runResp.status, 200);
+    await runResp.text();
+
+    const promResp = await api.app.request('/metrics', {
+      headers: { Authorization: 'Bearer metrics-secret' },
+    });
+    assert.equal(promResp.status, 200);
+    assert.match(promResp.headers.get('content-type') || '', /text\/plain/);
+    const promText = await promResp.text();
+    assert.match(promText, /super_agent_runs_total\{status="completed"\} 1/);
+    assert.match(promText, /super_agent_sessions_active 1/);
+    assert.match(promText, /super_agent_memory_rss_bytes \d+/);
+
+    // 3. ?format=json 输出结构化指标
+    const jsonResp = await api.app.request('/metrics?format=json', {
+      headers: { Authorization: 'Bearer metrics-secret' },
+    });
+    assert.equal(jsonResp.status, 200);
+    const jsonBody = (await jsonResp.json()) as any;
+    assert.equal(jsonBody.runs.completed, 1);
+    assert.equal(jsonBody.activeSessions, 1);
+
+    // 4. 依赖异常时 /readyz 返回 503
+    dbHealthy = false;
+    const notReadyResp = await api.app.request('/readyz');
+    assert.equal(notReadyResp.status, 503);
+    const notReadyBody = (await notReadyResp.json()) as any;
+    assert.equal(notReadyBody.status, 'not_ready');
+    assert.equal(notReadyBody.checks.rag.ok, false);
+  });
+});

@@ -1,3 +1,5 @@
+import { logger } from '../observability/logger.js';
+
 export type HookAction = 'allow' | 'block' | 'modify' | 'ask';
 
 export interface HookResult {
@@ -30,7 +32,7 @@ export class HookPipeline {
       try {
         const result = await hook.fn(toolName, currentInput);
         if (result.action === 'block') {
-          console.log(`  [hook:${hook.name}] 拦截 ${toolName}: ${result.reason}`);
+          logger.warn('hook.pre_blocked', { hook: hook.name, toolName, reason: result.reason });
           return result;
         }
         if (result.action === 'ask') {
@@ -43,11 +45,11 @@ export class HookPipeline {
         if (result.action === 'modify' && result.modifiedInput !== undefined) {
           currentInput = result.modifiedInput;
           wasModified = true;
-          console.log(`  [hook:${hook.name}] 修改了 ${toolName} 的输入`);
+          logger.debug('hook.pre_modified', { hook: hook.name, toolName });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`  [hook:${hook.name}] pre 异常（Fail-Closed 拦截）: ${msg}`);
+        logger.error('hook.pre_error_fail_closed', { hook: hook.name, toolName, error: msg });
         return {
           action: 'block',
           reason: `安全 Hook "${hook.name}" 执行异常（已 Fail-Closed 拦截）: ${msg}`,
@@ -68,11 +70,11 @@ export class HookPipeline {
         const result = await hook.fn(toolName, input, currentOutput);
         if (result.action === 'modify' && result.modifiedOutput !== undefined) {
           currentOutput = result.modifiedOutput;
-          console.log(`  [hook:${hook.name}] 修改了 ${toolName} 的输出`);
+          logger.debug('hook.post_modified', { hook: hook.name, toolName });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`  [hook:${hook.name}] post 异常: ${msg}`);
+        logger.error('hook.post_error', { hook: hook.name, toolName, error: msg });
       }
     }
 

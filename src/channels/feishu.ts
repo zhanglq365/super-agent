@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { ChannelDefinition, IncomingMessage, OutgoingMessage } from './types.js';
+import { logger } from '../observability/logger.js';
 
 export interface FeishuConfig {
   appId: string;
@@ -43,11 +44,11 @@ export class FeishuChannel implements ChannelDefinition {
     if (allowDashboard) {
       await this.startDashboard();
     } else if (this.config.enableDashboard && process.env.NODE_ENV === 'production') {
-      console.warn('    [feishu] 生产环境已强制禁用调试 Dashboard 与模拟 Webhook');
+      logger.warn('feishu.dashboard_disabled_in_production');
     }
 
     if (!this.config.appId || !this.config.appSecret) {
-      console.log('    飞书未配置 APP_ID / APP_SECRET，跳过建立长连接');
+      logger.info('feishu.ws_skipped_missing_credentials');
       return;
     }
 
@@ -99,7 +100,7 @@ export class FeishuChannel implements ChannelDefinition {
     });
 
     await this.wsClient.start({ eventDispatcher: dispatcher });
-    console.log('    飞书长连接已建立（无需 ngrok）');
+    logger.info('feishu.ws_connected');
   }
 
   async stop(): Promise<void> {
@@ -112,7 +113,7 @@ export class FeishuChannel implements ChannelDefinition {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`    [feishu] 关闭 wsClient 失败: ${msg}`);
+        logger.error('feishu.ws_close_failed', { error: msg });
       }
     }
 
@@ -131,7 +132,7 @@ export class FeishuChannel implements ChannelDefinition {
 
   async send(message: OutgoingMessage): Promise<void> {
     if (!this.larkClient) {
-      console.log(`    [feishu] 未配置飞书，跳过发送: ${message.text.slice(0, 50)}`);
+      logger.debug('feishu.send_skipped_unconfigured', { textLength: message.text.length });
       return;
     }
 
@@ -146,7 +147,7 @@ export class FeishuChannel implements ChannelDefinition {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`    [feishu] 发送失败: ${msg}`);
+      logger.error('feishu.send_failed', { channelId: message.channelId, error: msg });
     }
   }
 

@@ -44,6 +44,7 @@ import { pruneOldTraces, pruneTempSpillFiles } from '../trace/recorder.js';
 import { createAgentApiServer, type AgentApiRuntime } from '../server/api.js';
 import { FinOpsGuard } from '../security/guardrails.js';
 import { SessionManager } from '../session/manager.js';
+import { logger } from '../observability/logger.js';
 import {
   createTurnRunner,
   extractLastAssistantText,
@@ -362,7 +363,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`  ✗ MCP:${serverCfg.name} 连接失败: ${msg}`);
+        logger.error('mcp.connect_failed', { server: serverCfg.name, error: msg });
       }
     }
   };
@@ -462,13 +463,30 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
         approvalTimeoutMs: config.security.approvalTimeoutMs,
         traceDir,
         buildSystem,
-        checkReady: () => ({
-          ready: Boolean(model),
-          checks: {
-            model: { ok: Boolean(model) },
-            rag: { ok: true, detail: `${vectorStore.size()} chunks` },
-          },
-        }),
+        checkReady: () => {
+          const modelOk = Boolean(model);
+          let ragOk = true;
+          let ragDetail = 'disabled';
+          if (config.rag.enabled) {
+            try {
+              ragDetail = `${knowledgeBase.size()} chunks`;
+            } catch (err) {
+              ragOk = false;
+              ragDetail = err instanceof Error ? err.message : String(err);
+            }
+          }
+          const memoryOk = fs.existsSync(config.memory.dataDir);
+          const ready = modelOk && ragOk && memoryOk;
+          return {
+            ready,
+            checks: {
+              model: { ok: modelOk },
+              rag: { ok: ragOk, detail: ragDetail },
+              memory: { ok: memoryOk, detail: config.memory.dataDir },
+              sessions: { ok: true, detail: `${sessionManager.sessionCount} active` },
+            },
+          };
+        },
       });
       apiServerHandle = apiRuntime.listen(port, host);
       if (!options.silent) {
@@ -502,8 +520,8 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     // 优雅停机序：先标 /readyz=503 并等待在途 Run 排水 → 停入口 → 停调度 → 刷盘 → 关 MCP & SQLite
     if (apiRuntime) {
       const drained = await apiRuntime.drain(config.finops.drainTimeoutMs);
-      if (!drained.drainedCleanly && !options.silent) {
-        console.log(`  [shutdown] 排水超时，已强制取消剩余 ${drained.remaining} 个在途任务`);
+      if (!drained.drainedCleanly) {
+        logger.warn('shutdown.drain_timeout', { remainingRuns: drained.remaining });
       }
     }
     apiServerHandle?.close();

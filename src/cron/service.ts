@@ -1,6 +1,7 @@
 import type { CronJobConfig, CronJobState, RunLog, JobPayload } from './types.js';
 import { parseSchedule, getNextCronTime } from './parser.js';
 import { CronStore } from './store.js';
+import { logger } from '../observability/logger.js';
 
 export interface CronExecutor {
   runAgentPrompt: (prompt: string, timeout?: number) => Promise<string>;
@@ -132,7 +133,7 @@ export class CronService {
         } else if (parsed.type === 'once') { this.remove(state.config.id); }
       }, delayMs);
     } catch (err: any) {
-      console.log(`  [cron] ✗ 调度失败 ${state.config.id}: ${err.message}`);
+      logger.error('cron.schedule_failed', { jobId: state.config.id, error: err.message });
     }
   }
 
@@ -152,7 +153,11 @@ export class CronService {
       const maxRetries = state.config.maxRetries ?? 3;
       if (state.consecutiveFailures >= maxRetries) {
         state.config.enabled = false;
-        console.log(`  [cron] ✗ ${state.config.id} 连续失败 ${maxRetries} 次，已自动禁用`);
+        logger.warn('cron.job_auto_disabled', {
+          jobId: state.config.id,
+          consecutiveFailures: state.consecutiveFailures,
+          maxRetries,
+        });
         this.persist();
       }
     } finally { state.running = false; }

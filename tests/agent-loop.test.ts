@@ -7,7 +7,7 @@ import type { ModelMessage } from 'ai';
 import { agentLoop } from '../src/agent/loop.js';
 import { createCliLoopRenderer } from '../src/agent/cli-renderer.js';
 import { ToolRegistry } from '../src/tools/registry.js';
-import { weatherTool } from '../src/tools/index.js';
+import { mockWeatherTool as weatherTool } from './helpers/mock-tools.js';
 import { UsageTracker, normalizeUsage } from '../src/usage/tracker.js';
 import { LocalTraceRecorder, inspectTrace } from '../src/trace/recorder.js';
 import { createMockModel, setCacheEnabled } from '../src/mock-model.js';

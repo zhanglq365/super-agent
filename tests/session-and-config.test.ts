@@ -143,24 +143,26 @@ describe('会话持久化、配置校验与权限 Hook 管线测试', () => {
     const registry = new ToolRegistry();
     registry.register(...allTools);
 
-    // guest 角色不应暴露 bash / write_file / edit_file
+    // guest 角色不应暴露 bash / write_file / edit_file，且生产工具列表不含演示工具
     const guestScope = registry.createScope({ role: 'guest' });
     const guestToolNames = guestScope.getActiveTools().map((t) => t.name);
     assert.ok(!guestToolNames.includes('bash'));
     assert.ok(!guestToolNames.includes('write_file'));
-    assert.ok(guestToolNames.includes('get_weather'));
+    assert.ok(!guestToolNames.includes('get_weather'));
+    assert.ok(!guestToolNames.includes('start_preview'));
+    assert.ok(guestToolNames.includes('calculator'));
 
     // owner 角色下 bash 危险命令必须被确定性拒绝
     const ownerScope = registry.createScope({ role: 'owner' });
     const hooks = new HookPipeline();
-    hooks.registerPre('block-shenzhen', (toolName, input: any) => {
-      if (toolName === 'get_weather' && input?.city === '深圳') {
-        return { action: 'block', reason: '测试策略禁止查询深圳' };
+    hooks.registerPre('block-expr', (toolName, input: any) => {
+      if (toolName === 'calculator' && input?.expression === '999 + 1') {
+        return { action: 'block', reason: '测试策略禁止该表达式' };
       }
       return { action: 'allow' };
     });
     hooks.registerPost('tag-output', (toolName, _input, output) => {
-      if (toolName === 'get_weather') {
+      if (toolName === 'calculator') {
         return { action: 'modify', modifiedOutput: `[已审计] ${output}` };
       }
       return { action: 'allow' };
@@ -171,10 +173,10 @@ describe('会话持久化、配置校验与权限 Hook 管线测试', () => {
     const bashResult = await sdkTools.bash.execute({ command: 'rm -rf /tmp/something' });
     assert.match(bashResult, /\[拒绝执行\] 检测到危险操作/);
 
-    const blockedWeather = await sdkTools.get_weather.execute({ city: '深圳' });
-    assert.match(blockedWeather, /\[Hook 拦截\] 测试策略禁止查询深圳/);
+    const blockedCalc = await sdkTools.calculator.execute({ expression: '999 + 1' });
+    assert.match(blockedCalc, /\[Hook 拦截\] 测试策略禁止该表达式/);
 
-    const allowedWeather = await sdkTools.get_weather.execute({ city: '北京' });
-    assert.match(allowedWeather, /^\[已审计\] 晴/);
+    const allowedCalc = await sdkTools.calculator.execute({ expression: '2 + 3' });
+    assert.match(allowedCalc, /^\[已审计\] 2 \+ 3 = 5$/);
   });
 });

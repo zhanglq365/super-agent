@@ -7,7 +7,8 @@ import type { ModelMessage } from 'ai';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { agentLoop } from '../src/agent/loop.js';
 import { ToolRegistry } from '../src/tools/registry.js';
-import { allTools, weatherTool } from '../src/tools/index.js';
+import { allTools } from '../src/tools/index.js';
+import { mockWeatherTool } from './helpers/mock-tools.js';
 import { MockMCPClient } from '../src/tools/mcp-client.js';
 import { createToolSearchTool } from '../src/tools/tool-search.js';
 import { ChannelGateway } from '../src/channels/gateway.js';
@@ -37,7 +38,7 @@ function buildUsage() {
 describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
   it('5 个并发会话同时运行：死循环熔断、角色切换与 tool_search 解锁彼此完全零干扰', async () => {
     const catalog = new ToolRegistry();
-    catalog.register(...allTools);
+    catalog.register(...allTools, mockWeatherTool);
     catalog.register(createToolSearchTool());
     await catalog.registerMCPServer('github', new MockMCPClient());
 
@@ -281,7 +282,7 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
 
   it('Sub-Agent 严格继承父会话的角色权限（防止提权）并支持父级 AbortSignal 级联取消', async () => {
     const catalog = new ToolRegistry();
-    catalog.register(...allTools);
+    catalog.register(...allTools, mockWeatherTool);
 
     const agentRegistry = new SubAgentRegistry({
       maxSpawnDepth: 1,

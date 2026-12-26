@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { ModelMessage } from 'ai';
 import { createAgentApiServer } from '../src/server/api.js';
 import { ToolRegistry } from '../src/tools/registry.js';
-import { weatherTool } from '../src/tools/index.js';
+import { mockWeatherTool as weatherTool } from './helpers/mock-tools.js';
 import { HookPipeline } from '../src/security/hooks.js';
 import { StructuredLogger, runWithLogContext, type LogEntry } from '../src/observability/logger.js';
 import { LocalTraceRecorder, inspectTrace } from '../src/trace/recorder.js';

@@ -2,26 +2,16 @@ import type { CronJobConfig, CronJobState, RunLog, JobPayload } from './types.js
 import { parseSchedule, getNextCronTime } from './parser.js';
 import { CronStore } from './store.js';
 
-const QUOTES = [
-  '\u201C知之为知之，不知为不知，是知也。\u201D \u2014\u2014 孔子',
-  '\u201C学而不思则罔，思而不学则殆。\u201D \u2014\u2014 孔子',
-  '\u201C千里之行，始于足下。\u201D \u2014\u2014 老子',
-  '\u201C天行健，君子以自强不息。\u201D \u2014\u2014 《周易》',
-  '\u201C不积跬步，无以至千里。\u201D \u2014\u2014 荀子',
-  '\u201CStay hungry, stay foolish.\u201D \u2014\u2014 Steve Jobs',
-  '\u201CThe best way to predict the future is to invent it.\u201D \u2014\u2014 Alan Kay',
-  '\u201CTalk is cheap. Show me the code.\u201D \u2014\u2014 Linus Torvalds',
-  '\u201CSimplicity is the ultimate sophistication.\u201D \u2014\u2014 Leonardo da Vinci',
-  '\u201CFirst, solve the problem. Then, write the code.\u201D \u2014\u2014 John Johnson',
-];
-
 export interface CronExecutor {
   runAgentPrompt: (prompt: string, timeout?: number) => Promise<string>;
   notify?: (message: string) => void;
 }
 
+export type CronHandlerFn = () => string | Promise<string>;
+
 export class CronService {
   private jobs = new Map<string, CronJobState>();
+  private handlers = new Map<string, CronHandlerFn>();
   private store: CronStore;
   private executor?: CronExecutor;
   private running = false;
@@ -29,6 +19,10 @@ export class CronService {
   constructor(baseDir = '.') {
     this.store = new CronStore(baseDir);
     this.store.init();
+  }
+
+  registerHandler(name: string, fn: CronHandlerFn): void {
+    this.handlers.set(name, fn);
   }
 
   setExecutor(executor: CronExecutor): void {
@@ -179,10 +173,11 @@ export class CronService {
       return this.executor.runAgentPrompt(payload.prompt, timeout);
     }
     if (payload.type === 'handler') {
-      if (payload.handler === 'random-quote') {
-        return QUOTES[Math.floor(Math.random() * QUOTES.length)];
+      const fn = this.handlers.get(payload.handler);
+      if (fn) {
+        return fn();
       }
-      return `[handler] ${payload.handler} — handler 类型需要通过插件注册`;
+      return `[handler] 未注册的 handler: ${payload.handler}`;
     }
     return '未知 payload 类型';
   }

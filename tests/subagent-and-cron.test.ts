@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { ModelMessage } from 'ai';
 import { agentLoop } from '../src/agent/loop.js';
 import { ToolRegistry } from '../src/tools/registry.js';
-import { weatherTool } from '../src/tools/index.js';
+import { mockWeatherTool as weatherTool } from './helpers/mock-tools.js';
 import { SubAgentRegistry } from '../src/agents/registry.js';
 import { createSpawnTool } from '../src/tools/spawn-tools.js';
 import { CronService } from '../src/cron/service.js';

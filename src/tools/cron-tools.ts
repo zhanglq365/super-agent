@@ -14,7 +14,7 @@ export function createCronTool(cronService: CronService): ToolDefinition {
         name: { type: 'string', description: '任务名称（add 时必填）' },
         schedule: { type: 'string', description: '调度表达式：cron("*/5 * * * *")、间隔("every 30s")、一次性(ISO 时间戳)' },
         prompt: { type: 'string', description: '任务执行时发送给 Agent 的 prompt（add 时与 handler 二选一）' },
-        handler: { type: 'string', description: '内置 handler 名称，如 "random-quote"（add 时与 prompt 二选一）' },
+        handler: { type: 'string', description: '已注册的自定义 handler 名称（add 时与 prompt 二选一）' },
       },
       required: ['action'],
     },

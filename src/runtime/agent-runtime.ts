@@ -29,7 +29,6 @@ import { createRagTools } from '../tools/rag-tools.js';
 import { memoryContext, ragContext } from '../context/prompt-pipes.js';
 import { SkillLoader } from '../skills/loader.js';
 import { PluginManager } from '../plugins/manager.js';
-import { supabasePlugin } from '../plugins/supabase-plugin.js';
 import type { PluginDefinition } from '../plugins/types.js';
 import { ChannelGateway } from '../channels/gateway.js';
 import { FeishuChannel } from '../channels/feishu.js';
@@ -316,9 +315,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
 
   // ── Plugins ─────────────────────────────────
   const pluginManager = new PluginManager(registry);
-  const availablePlugins = new Map<string, PluginDefinition>([
-    ['supabase', supabasePlugin],
-  ]);
+  const availablePlugins = new Map<string, PluginDefinition>();
 
   // ── Cron Service ────────────────────────────
   const cronService = new CronService(config.cron.dataDir);

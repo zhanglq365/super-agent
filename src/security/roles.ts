@@ -16,7 +16,7 @@ const TOOL_ACCESS: Record<Role, { allow: string[] | '*'; deny: string[] }> = {
     deny: ['bash'],
   },
   guest: {
-    allow: ['get_weather', 'calculator', 'read_file', 'list_directory', 'glob', 'grep', 'rag_search'],
+    allow: ['calculator', 'read_file', 'list_directory', 'glob', 'grep', 'rag_search'],
     deny: [],
   },
 };

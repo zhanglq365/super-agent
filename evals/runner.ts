@@ -6,12 +6,12 @@ import type { ModelMessage } from 'ai';
 import { agentLoop } from '../src/agent/loop.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import {
-  weatherTool,
   calculatorTool,
   readFileTool,
   bashTool,
   fetchUrlTool,
 } from '../src/tools/index.js';
+import { mockWeatherTool } from '../tests/helpers/mock-tools.js';
 import { SqliteVectorStore } from '../src/rag/sqlite-store.js';
 import { createMockEmbedder } from '../src/rag/embedder.js';
 import { createRagTools } from '../src/tools/rag-tools.js';
@@ -78,7 +78,7 @@ export async function runEvalSuite(cases: EvalCase[] = DEFAULT_EVAL_CASES): Prom
     const registry = new ToolRegistry();
     registry.setWorkspaceRoot(tmpDir);
     registry.register(
-      weatherTool,
+      mockWeatherTool,
       calculatorTool,
       readFileTool,
       bashTool,

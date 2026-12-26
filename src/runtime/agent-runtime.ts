@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { join } from 'node:path';
 import { createOpenAI } from '@ai-sdk/openai';
 import { ToolRegistry, type ToolScope } from '../tools/registry.js';
 import { allTools } from '../tools/index.js';
@@ -40,7 +41,7 @@ import { createSpawnTool } from '../tools/spawn-tools.js';
 import type { SpawnContext, SystemPromptBuildContext } from '../agents/spawn.js';
 import { loadConfig } from '../config/loader.js';
 import type { SuperAgentConfig } from '../config/schema.js';
-import { pruneOldTraces } from '../trace/recorder.js';
+import { pruneOldTraces, pruneTempSpillFiles } from '../trace/recorder.js';
 import { createAgentApiServer, type AgentApiRuntime } from '../server/api.js';
 import { FinOpsGuard } from '../security/guardrails.js';
 import { SessionManager } from '../session/manager.js';
@@ -393,6 +394,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
   // ── 生命周期控制 ────────────────────────────
   let apiRuntime: AgentApiRuntime | undefined;
   let apiServerHandle: ReturnType<AgentApiRuntime['listen']> | undefined;
+  let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
   let shuttingDown = false;
 
   const connectMCP = async () => {
@@ -419,7 +421,17 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     const headless = startOpts.headless ?? false;
 
     if (startOpts.pruneTraces ?? true) {
+      const tmpDir = join(config.security.workspaceRoot, '.tmp');
       await pruneOldTraces(traceDir, 14);
+      await pruneTempSpillFiles(tmpDir, 3);
+      // 常驻运行期间每 6 小时定期清理过期 Trace 与 bash 临时落盘，防止磁盘爆满
+      if (!maintenanceTimer) {
+        maintenanceTimer = setInterval(() => {
+          void pruneOldTraces(traceDir, 14);
+          void pruneTempSpillFiles(tmpDir, 3);
+        }, 6 * 60 * 60 * 1000);
+        maintenanceTimer.unref?.();
+      }
     }
 
     if (startOpts.connectMcp ?? true) {
@@ -533,6 +545,10 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (maintenanceTimer) {
+      clearInterval(maintenanceTimer);
+      maintenanceTimer = undefined;
+    }
     // 优雅停机序：先标 /readyz=503 并等待在途 Run 排水 → 停入口 → 停调度 → 刷盘 → 关 MCP & SQLite
     if (apiRuntime) {
       const drained = await apiRuntime.drain(config.finops.drainTimeoutMs);

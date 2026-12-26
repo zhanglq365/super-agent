@@ -47,7 +47,11 @@ export class HookPipeline {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`  [hook:${hook.name}] pre 异常: ${msg}`);
+        console.error(`  [hook:${hook.name}] pre 异常（Fail-Closed 拦截）: ${msg}`);
+        return {
+          action: 'block',
+          reason: `安全 Hook "${hook.name}" 执行异常（已 Fail-Closed 拦截）: ${msg}`,
+        };
       }
     }
 

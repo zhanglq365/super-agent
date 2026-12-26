@@ -352,3 +352,36 @@ export async function pruneOldTraces(
   }
   return removed;
 }
+
+/**
+ * 清理过期的临时落盘文件（如 `.tmp/bash-*.log`），避免常驻容器磁盘被大输出撑爆。
+ */
+export async function pruneTempSpillFiles(
+  directory: string = '.tmp',
+  maxAgeDays: number = 3,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  const cutoff = nowMs - Math.max(1, maxAgeDays) * 24 * 60 * 60 * 1000;
+  let files: string[];
+  try {
+    files = await readdir(directory);
+  } catch {
+    return 0;
+  }
+
+  let removed = 0;
+  for (const file of files) {
+    if (!file.startsWith('bash-') || !file.endsWith('.log')) continue;
+    const full = join(directory, file);
+    try {
+      const info = await stat(full);
+      if (info.mtimeMs < cutoff) {
+        await unlink(full);
+        removed++;
+      }
+    } catch {
+      // 忽略并发删除或权限异常
+    }
+  }
+  return removed;
+}

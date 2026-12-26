@@ -131,9 +131,15 @@ export class MemoryStore {
       entry.content,
     ].join('\n');
 
-    fs.writeFileSync(filePath, fileContent, 'utf-8');
+    this.atomicWrite(filePath, fileContent);
     this.updateIndex(targetDir, entry.name, filename, entry.description);
     return filename;
+  }
+
+  private atomicWrite(targetPath: string, content: string): void {
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    fs.renameSync(tmpPath, targetPath);
   }
 
   private updateIndex(dir: string, name: string, filename: string, description: string): void {
@@ -155,7 +161,7 @@ export class MemoryStore {
       lines.push(newLine);
     }
 
-    fs.writeFileSync(indexPath, lines.join('\n'), 'utf-8');
+    this.atomicWrite(indexPath, lines.join('\n'));
   }
 
   private listInDir(dir: string, scope: MemoryScope): MemoryEntry[] {
@@ -245,7 +251,7 @@ export class MemoryStore {
     } else {
       updated = raw.replace(/^---\n/, `---\nlastReadAt: ${now}\n`);
     }
-    fs.writeFileSync(filePath, updated, 'utf-8');
+    this.atomicWrite(filePath, updated);
   }
 
   delete(filename: string, options?: MemoryScopeOptions): boolean {

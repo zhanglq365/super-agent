@@ -3,6 +3,13 @@ import type { CronJobConfig, RunLog } from './types.js';
 
 const JOBS_FILE = '.cron/jobs.json';
 const LOGS_FILE = '.cron/logs.jsonl';
+const MAX_LOGS_BYTES = 5 * 1024 * 1024; // 5MB 上限，防止日志无限增长
+
+function atomicWriteFileSync(targetPath: string, content: string): void {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf-8');
+  fs.renameSync(tmpPath, targetPath);
+}
 
 export class CronStore {
   constructor(private baseDir: string = '.') { }
@@ -27,11 +34,18 @@ export class CronStore {
 
   saveJobs(jobs: CronJobConfig[]): void {
     this.init();
-    fs.writeFileSync(this.jobsPath, JSON.stringify({ jobs }, null, 2));
+    atomicWriteFileSync(this.jobsPath, JSON.stringify({ jobs }, null, 2));
   }
 
   appendLog(log: RunLog): void {
     this.init();
+    try {
+      if (fs.existsSync(this.logsPath) && fs.statSync(this.logsPath).size >= MAX_LOGS_BYTES) {
+        fs.renameSync(this.logsPath, `${this.logsPath}.1`);
+      }
+    } catch {
+      /* ignore rotation race */
+    }
     fs.appendFileSync(this.logsPath, JSON.stringify(log) + '\n');
   }
 

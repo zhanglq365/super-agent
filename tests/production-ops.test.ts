@@ -7,7 +7,9 @@ import Database from 'better-sqlite3';
 import type { ModelMessage } from 'ai';
 import { SqliteVectorStore } from '../src/rag/sqlite-store.js';
 import { UsageTracker } from '../src/usage/tracker.js';
-import { pruneOldTraces } from '../src/trace/recorder.js';
+import { pruneOldTraces, pruneTempSpillFiles } from '../src/trace/recorder.js';
+import { HookPipeline } from '../src/security/hooks.js';
+import { CronStore } from '../src/cron/store.js';
 import {
   FinOpsGuard,
   checkInputGuardrail,
@@ -358,4 +360,54 @@ test('P1-2 超时与取消加固：精准状态码判定、sleep 可取消、LLM
   const vecs = await embedFn(['hello']);
   assert.equal(vecs.length, 1);
   assert.ok(receivedSignal instanceof AbortSignal, 'Embedder fetch 必须携带超时 AbortSignal');
+});
+
+test('P1-3 Pre-Hook Fail-Closed、原子写与临时落盘清理', async () => {
+  await withTempDir(async (dir) => {
+    // 1. Pre-Hook 抛错必须 Fail-Closed 拦截而非静默放行
+    const hooks = new HookPipeline();
+    hooks.registerPre('broken-policy', () => {
+      throw new Error('policy db unreachable');
+    });
+    const preRes = await hooks.runPre('bash', { command: 'echo hi' });
+    assert.equal(preRes.action, 'block');
+    assert.match(preRes.reason || '', /Fail-Closed/);
+
+    // 2. pruneTempSpillFiles 仅清理过期 bash-*.log
+    const tmpDir = join(dir, '.tmp');
+    await fs.mkdir(tmpDir, { recursive: true });
+    const oldLog = join(tmpDir, 'bash-old.log');
+    const freshLog = join(tmpDir, 'bash-fresh.log');
+    const otherFile = join(tmpDir, 'keep.txt');
+    await fs.writeFile(oldLog, 'old');
+    await fs.writeFile(freshLog, 'fresh');
+    await fs.writeFile(otherFile, 'keep');
+
+    const now = Date.now();
+    const fiveDaysAgo = new Date(now - 5 * 24 * 60 * 60 * 1000);
+    await fs.utimes(oldLog, fiveDaysAgo, fiveDaysAgo);
+    await fs.utimes(otherFile, fiveDaysAgo, fiveDaysAgo);
+
+    const removed = await pruneTempSpillFiles(tmpDir, 3, now);
+    assert.equal(removed, 1);
+    const left = (await fs.readdir(tmpDir)).sort();
+    assert.deepEqual(left, ['bash-fresh.log', 'keep.txt']);
+
+    // 3. CronStore 原子写 jobs.json 无残留 .tmp 文件
+    const cronStore = new CronStore(dir);
+    cronStore.saveJobs([
+      {
+        id: 'j1',
+        name: 'daily',
+        schedule: '0 9 * * *',
+        scheduleType: 'cron',
+        payload: { type: 'agent', prompt: 'hi' },
+        enabled: true,
+        source: 'runtime',
+      },
+    ]);
+    assert.equal(cronStore.loadJobs().length, 1);
+    const cronFiles = await fs.readdir(join(dir, '.cron'));
+    assert.ok(!cronFiles.some(f => f.endsWith('.tmp')), '原子写完成后不应残留临时文件');
+  });
 });

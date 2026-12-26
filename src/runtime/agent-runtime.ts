@@ -62,9 +62,20 @@ export {
   type TurnRunnerDeps,
 } from './turn-runner.js';
 
-function createModelFromConfig(cfg: SuperAgentConfig['model'], overrideModelName?: string) {
+function createModelFromConfig(
+  cfg: SuperAgentConfig['model'],
+  overrideModelName?: string,
+  requireRealModel = false,
+) {
   const modelName = overrideModelName || cfg.name;
-  if (!cfg.apiKey) return createMockModel();
+  if (!cfg.apiKey) {
+    if (requireRealModel) {
+      throw new Error(
+        'Refusing to start in production mode without a configured model API key (set DASHSCOPE_API_KEY / OPENAI_API_KEY or model.apiKey)',
+      );
+    }
+    return createMockModel();
+  }
   const provider = createOpenAI({ baseURL: cfg.baseURL, apiKey: cfg.apiKey });
   return provider.chat(modelName);
 }
@@ -158,22 +169,23 @@ export interface AgentRuntime {
 export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): AgentRuntime {
   const config = options.config ?? loadConfig(options.configPath);
   const baseDir = options.baseDir ?? '.';
-  const dbPath = options.dbPath ?? 'knowledge.db';
+  const dbPath = options.dbPath ?? config.rag.dbPath;
   const traceDir = options.traceDir ?? '.traces';
   const skillsDir = options.skillsDir ?? '.';
   const persistSessions = options.persistSessions ?? true;
   const enableTrace = options.enableTrace ?? true;
+  const isProduction = process.env.NODE_ENV === 'production';
 
-  const model = options.model ?? createModelFromConfig(config.model);
+  const model = options.model ?? createModelFromConfig(config.model, undefined, isProduction);
   const fallbackModel =
     options.fallbackModel ??
     (config.model.fallbackName
-      ? createModelFromConfig(config.model, config.model.fallbackName)
+      ? createModelFromConfig(config.model, config.model.fallbackName, isProduction)
       : undefined);
   const summaryModel =
     options.summaryModel ??
     (config.model.summaryName
-      ? createModelFromConfig(config.model, config.model.summaryName)
+      ? createModelFromConfig(config.model, config.model.summaryName, isProduction)
       : undefined);
 
   const finOpsGuard = new FinOpsGuard({

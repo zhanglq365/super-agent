@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 import { chunkDocument, type Chunk } from './chunker.js';
@@ -145,11 +146,14 @@ export class SqliteVectorStore {
   readonly embeddingModel: string;
   private readonly batchSize: number;
 
-  constructor(dbPath: string = 'knowledge.db', options: SqliteVectorStoreOptions = {}) {
+  constructor(dbPath: string = '.data/knowledge.db', options: SqliteVectorStoreOptions = {}) {
     this.dimensions = options.dimensions ?? DIMS;
     this.embeddingModel = options.embeddingModel ?? 'text-embedding-v3';
     this.batchSize = options.batchSize ?? 10;
 
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
     this.db = new Database(dbPath);
     // 生产并发加固：开启 WAL 日志模式（读写互不阻塞）与 5s 忙等待超时，防止并发下抛出 SQLITE_BUSY
     this.db.pragma('journal_mode = WAL');

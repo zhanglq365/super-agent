@@ -198,3 +198,53 @@ test('extractLastAssistantText：兼容字符串与多段数组内容', () => {
     'part1-part2',
   );
 });
+
+test('P0-3 容器持久化与生产 Fail-Fast：自动创建嵌套 dbPath 目录，生产缺模型 Key 拒绝启动', async () => {
+  await withTempDir(async (dir) => {
+    const nestedDb = join(dir, 'nested', '.data', 'knowledge.db');
+    const cfg = SuperAgentConfigSchema.parse({
+      memory: { dataDir: dir },
+      cron: { enabled: false, dataDir: dir },
+      rag: { enabled: true, docsDir: join(dir, 'docs'), dbPath: nestedDb },
+      usage: { trackingFile: join(dir, 'usage', 'today.jsonl') },
+      mcpServers: [],
+      plugins: [],
+    });
+
+    // 默认 Schema dbPath 应指向可挂载的 .data/knowledge.db
+    assert.equal(SuperAgentConfigSchema.parse({}).rag.dbPath, '.data/knowledge.db');
+
+    // 自动创建嵌套目录并成功建库
+    const runtime = createAgentRuntime({
+      config: cfg,
+      model: createScriptedModel([{ type: 'text', text: 'ok' }]),
+      baseDir: dir,
+      traceDir: join(dir, 'traces'),
+      skillsDir: dir,
+      silent: true,
+    });
+    await runtime.shutdown();
+    const stat = await fs.stat(nestedDb);
+    assert.ok(stat.isFile());
+
+    // 生产模式且未配置模型 API Key 时必须 Fail-Fast，不得静默退化 MockModel
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      assert.throws(
+        () =>
+          createAgentRuntime({
+            config: cfg,
+            baseDir: dir,
+            traceDir: join(dir, 'traces'),
+            skillsDir: dir,
+            silent: true,
+          }),
+        /production mode without a configured model API key/i,
+      );
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
+  });
+});

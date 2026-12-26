@@ -67,6 +67,8 @@ export const MemoryConfigSchema = z.object({
 export const RagConfigSchema = z.object({
   enabled: z.boolean().default(true),
   docsDir: z.string().default('docs'),
+  /** SQLite 向量知识库文件路径（默认放在可挂载持久化的 .data/ 目录） */
+  dbPath: z.string().default('.data/knowledge.db'),
   embeddingDims: z.number().min(32).max(4096).default(128),
   batchSize: z.number().min(1).max(64).default(10),
 });

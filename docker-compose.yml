@@ -17,7 +17,8 @@ services:
       - PORT=3001
       - LOG_FORMAT=json
     volumes:
-      # 持久化有状态目录与知识库（容器重建后会话、记忆、定时任务与 RAG 索引完整保留）
+      # 持久化有状态目录与知识库（含 .data/knowledge.db 及其 WAL/SHM 文件）
+      - super_agent_data:/app/.data
       - super_agent_sessions:/app/.sessions
       - super_agent_memory:/app/.memory
       - super_agent_usage:/app/.usage
@@ -27,6 +28,7 @@ services:
       - ./super-agent.config.json:/app/super-agent.config.json:ro
 
 volumes:
+  super_agent_data:
   super_agent_sessions:
   super_agent_memory:
   super_agent_usage:

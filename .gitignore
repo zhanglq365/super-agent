@@ -22,6 +22,8 @@ pnpm-debug.log*
 .usage/
 .cron/
 .traces/
+.data/
+.tmp/
 super-agent.config.json
 *.db
 *.db-wal

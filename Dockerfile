@@ -31,9 +31,11 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=node:node /app/package.json ./
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node .skills ./.skills
+COPY --chown=node:node app ./app
 
-# 预创建有状态持久化目录并赋予 node 用户写权限
-RUN mkdir -p /app/.sessions /app/.memory /app/.usage /app/.traces /app/.cron /app/docs \
+# 预创建有状态持久化目录（含 SQLite WAL 专用 .data 目录）并赋予 node 用户写权限
+RUN mkdir -p /app/.data /app/.sessions /app/.memory /app/.usage /app/.traces /app/.cron /app/docs \
     && chown -R node:node /app
 
 USER node

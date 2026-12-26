@@ -9,6 +9,7 @@ dist
 .usage
 .traces
 .cron
+.data
 .tmp
 *.db
 *.db-wal

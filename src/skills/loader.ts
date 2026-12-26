@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { wrapSystemReminder } from '../context/prompt-builder.js';
 
 export interface SkillDefinition {
   name: string;
@@ -50,6 +51,27 @@ export class SkillLoader {
 
   get(name: string): SkillDefinition | undefined {
     return this.skills.get(name);
+  }
+
+  /**
+   * 生成静态 Skill 目录摘要（用于 System Prompt 前缀，不随激活状态变化，保护 KV Cache）。
+   */
+  buildCatalogSection(): string | null {
+    if (this.skills.size === 0) return null;
+    const lines = [
+      '可用的 Skills（可通过 /skill load <name> 或 /<name> 激活）：',
+      ...this.list().map(s => `  /${s.name} — ${s.description}`),
+    ];
+    return lines.join('\n');
+  }
+
+  /**
+   * 将具体 Skill 正文包装为对话流尾部的 <system-reminder>，避免中途改写 System Prompt。
+   */
+  formatActivationReminder(name: string): string | null {
+    const skill = this.skills.get(name);
+    if (!skill) return null;
+    return wrapSystemReminder(`[激活的 Skill: ${skill.name}]\n${skill.content}`);
   }
 
   buildPromptSection(activeSkills: Set<string>): string | null {

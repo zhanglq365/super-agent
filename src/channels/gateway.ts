@@ -131,7 +131,9 @@ export class ChannelGateway {
           messageCount: session.messages.length,
         });
 
-        const beforeLen = session.messages.length;
+        // 持久化游标：若本轮中途触发 compaction，keptMessages 已随检查点落盘，
+        // 游标前移至 keptMessages.length 可防止本轮结束时重复写入同一批消息。
+        let persistedCursor = session.messages.length;
         const ac = new AbortController();
         session.activeAbort = ac;
 
@@ -147,6 +149,12 @@ export class ChannelGateway {
               signal: ac.signal,
               sessionId: sessionKey,
               silent: this.options.silent,
+              timestamps: session.timestamps,
+              contextGuard: session.contextGuard,
+              onCompaction: ({ summary, keptMessages }) => {
+                session.store?.appendCompaction(summary, keptMessages);
+                persistedCursor = keptMessages.length;
+              },
             },
           );
         } finally {
@@ -155,11 +163,7 @@ export class ChannelGateway {
           }
         }
 
-        const newMessages = session.messages.slice(beforeLen);
-        const now = Date.now();
-        for (let i = beforeLen; i < session.messages.length; i++) {
-          session.timestamps.set(i, now);
-        }
+        const newMessages = session.messages.slice(persistedCursor);
         session.store?.appendAll(newMessages);
 
         const lastMsg = session.messages[session.messages.length - 1];

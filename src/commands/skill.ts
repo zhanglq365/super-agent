@@ -6,7 +6,7 @@ import type { SkillLoader } from '../skills/loader.js';
 export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<string>): CommandHandler[] {
   return [
     // /skill list
-    (cmd, ctx) => {
+    (cmd) => {
       if (cmd !== '/skill' && cmd !== '/skill list' && cmd !== 'skill list') return false;
       const skills = skillLoader.list();
       if (skills.length === 0) {
@@ -22,7 +22,7 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
       return true;
     },
 
-    // /skill load <name>
+    // /skill load <name> — 通过消息流注入 <system-reminder>，保持 System Prompt 静态不变
     (cmd, ctx) => {
       const match = cmd.match(/^\/skill\s+load\s+(\S+)$/);
       if (!match) return false;
@@ -32,13 +32,23 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
         console.log(`\n[skills] 找不到 skill: ${name}\n`);
         return true;
       }
-      activeSkills.add(name);
+      // 仅在首次激活时把 Skill 正文以 <system-reminder> 追加到消息流尾部，避免改写静态 System Prompt 击穿 KV Cache
+      if (!activeSkills.has(name)) {
+        activeSkills.add(name);
+        const reminder = skillLoader.formatActivationReminder(name);
+        if (reminder) {
+          const reminderMsg: ModelMessage = { role: 'user', content: reminder };
+          ctx.messages.push(reminderMsg);
+          ctx.timestamps.set(ctx.messages.length - 1, Date.now());
+          ctx.sessionStore.append(reminderMsg);
+        }
+      }
       console.log(`\n[skills] 已激活: ${name} — ${skill.description}\n`);
       return true;
     },
 
     // /skill unload <name>
-    (cmd, ctx) => {
+    (cmd) => {
       const match = cmd.match(/^\/skill\s+unload\s+(\S+)$/);
       if (!match) return false;
       const name = match[1];
@@ -51,7 +61,7 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
       return true;
     },
 
-    // /<skill-name> — 直接用 /code-review 激活并触发
+    // /<skill-name> — 直接用 /code-review 激活并触发（不污染静态 System Prompt）
     (cmd, ctx) => {
       if (!cmd.startsWith('/')) return false;
       const parts = cmd.slice(1).split(/\s+/);
@@ -59,15 +69,18 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
       const skill = skillLoader.get(name);
       if (!skill) return false;
 
+      const newlyActivated = !activeSkills.has(name);
       activeSkills.add(name);
       console.log(`\n[skills] 激活 ${name}，开始执行...`);
 
       const args = parts.slice(1).join(' ');
-      const content = args
-        ? `${skill.content}\n\n用户指令: ${args}`
-        : skill.content;
+      const reminder = newlyActivated ? skillLoader.formatActivationReminder(name) : null;
+      const segments = [
+        reminder,
+        args ? `请按 ${name} 技能规范处理以下任务：${args}` : `请按 ${name} 技能规范开始执行。`,
+      ].filter(Boolean);
 
-      const userMsg: ModelMessage = { role: 'user', content };
+      const userMsg: ModelMessage = { role: 'user', content: segments.join('\n\n') };
       ctx.messages.push(userMsg);
       ctx.timestamps.set(ctx.messages.length - 1, Date.now());
       ctx.sessionStore.append(userMsg);
@@ -75,7 +88,10 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
       const currentSystem = ctx.builder.build(ctx.makePromptCtx());
       const beforeLen = ctx.messages.length;
 
-      agentLoop(ctx.model, ctx.registry, ctx.messages, currentSystem, ctx.tracker).then(() => {
+      agentLoop(ctx.model, ctx.registry, ctx.messages, currentSystem, {
+        tracker: ctx.tracker,
+        timestamps: ctx.timestamps,
+      }).then(() => {
         const newMessages = ctx.messages.slice(beforeLen);
         const now = Date.now();
         for (let i = beforeLen; i < ctx.messages.length; i++) ctx.timestamps.set(i, now);

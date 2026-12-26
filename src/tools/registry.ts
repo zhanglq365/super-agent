@@ -59,7 +59,8 @@ export interface ToolScope {
   getAll(): ToolDefinition[];
   getActiveTools(): ToolDefinition[];
   getDeferredToolSummary(): string;
-  searchTools(query: string): ToolDefinition[];
+  getCatalogDeferredSummary(): string;
+  searchTools(query: string, topK?: number): ToolDefinition[];
   countTokenEstimate(): { active: number; deferred: number; total: number };
   createChildScope(options?: ChildScopeOptions): SessionToolScope;
   toAISDKFormat(options?: Set<string> | ToolFormatOptions): Record<string, any>;
@@ -204,33 +205,79 @@ export class SessionToolScope implements ToolScope {
       return tool.shouldDefer && !this.discoveredTools.has(tool.name);
     });
 
-    if (deferred.length === 0) return '';
-
-    const lines = deferred.map(t => {
-      const hint = t.searchHint ? ` — ${t.searchHint}` : '';
-      return `  - ${t.name}${hint}`;
-    });
-
-    return `\n以下工具可用，但需要先通过 tool_search 搜索获取完整定义：\n${lines.join('\n')}`;
+    return formatDeferredLines(deferred);
   }
 
-  searchTools(query: string): ToolDefinition[] {
-    const q = query.trim();
-    const results: ToolDefinition[] = [];
+  /**
+   * 返回当前角色与 Profile 下所有延迟工具的静态目录（不随 discoveredTools 动态删减，保证 System Prompt 前缀稳定）。
+   */
+  getCatalogDeferredSummary(): string {
+    const deferred = this.getAll().filter(tool => {
+      if (tool.profile && !tool.profile.includes(this.activeProfile)) return false;
+      if (!canUseTool(this.currentRole, tool.name)) return false;
+      return Boolean(tool.shouldDefer);
+    });
 
-    const names = q.includes(',')
+    return formatDeferredLines(deferred);
+  }
+
+  /**
+   * 延迟工具检索（支持逗号分隔多查询）：
+   * 1. 先尝试精确全名匹配（兼容旧版直接传 toolName）；
+   * 2. 再回退到中英文分词加权模糊检索（兼容自然语言意图查询，如“搜索仓库” / “github issue”）。
+   * 命中的工具会被加入当前会话的 `discoveredTools`，在下一步正式暴露完整 Schema，
+   * 全程受 `profile` 与 `currentRole` 双重过滤，防止越权解锁工具。
+   */
+  searchTools(query: string, topK = 5): ToolDefinition[] {
+    const q = query.trim();
+    if (!q) return [];
+
+    const matched = new Map<string, ToolDefinition>();
+    const segments = q.includes(',')
       ? q.split(',').map(n => n.trim()).filter(Boolean)
       : [q];
 
-    for (const name of names) {
-      const tool = this.get(name);
-      if (tool && tool.name !== 'tool_search' && canUseTool(this.currentRole, tool.name)) {
-        results.push(tool);
+    const candidates = this.getAll().filter(
+      tool =>
+        tool.name !== 'tool_search' &&
+        (!tool.profile || tool.profile.includes(this.activeProfile)) &&
+        canUseTool(this.currentRole, tool.name),
+    );
+
+    for (const seg of segments) {
+      // 1. 精确全名优先匹配
+      const exact = this.get(seg);
+      if (
+        exact &&
+        exact.name !== 'tool_search' &&
+        (!exact.profile || exact.profile.includes(this.activeProfile)) &&
+        canUseTool(this.currentRole, exact.name)
+      ) {
+        matched.set(exact.name, exact);
+        this.discoveredTools.add(exact.name);
+        continue;
+      }
+
+      // 2. 关键词 / 自然语言意图加权检索（工具名 3x + searchHint 2x + description 1x）
+      const queryTokens = tokenizeToolQuery(seg);
+      if (queryTokens.length === 0) continue;
+
+      const scored = candidates
+        .map(tool => ({
+          tool,
+          score: scoreToolMatch(tool, seg.toLowerCase(), queryTokens),
+        }))
+        .filter(item => item.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+
+      for (const { tool } of scored) {
+        matched.set(tool.name, tool);
         this.discoveredTools.add(tool.name);
       }
     }
 
-    return results;
+    return Array.from(matched.values());
   }
 
   countTokenEstimate(): { active: number; deferred: number; total: number } {
@@ -513,8 +560,12 @@ export class ToolRegistry implements ToolScope {
     return this.defaultScope.getDeferredToolSummary();
   }
 
-  searchTools(query: string): ToolDefinition[] {
-    return this.defaultScope.searchTools(query);
+  getCatalogDeferredSummary(): string {
+    return this.defaultScope.getCatalogDeferredSummary();
+  }
+
+  searchTools(query: string, topK?: number): ToolDefinition[] {
+    return this.defaultScope.searchTools(query, topK);
   }
 
   countTokenEstimate(): { active: number; deferred: number; total: number } {
@@ -544,4 +595,94 @@ export function truncateResult(text: string, maxChars: number = DEFAULT_MAX_RESU
   const dropped = text.length - headSize - tailSize;
 
   return `${head}\n\n... [省略 ${dropped} 字符] ...\n\n${tail}`;
+}
+
+function formatDeferredLines(deferred: ToolDefinition[]): string {
+  if (deferred.length === 0) return '';
+  const lines = deferred.map(t => {
+    const hint = t.searchHint ? ` — ${t.searchHint}` : '';
+    return `  - ${t.name}${hint}`;
+  });
+  return `\n延迟工具目录（需先调用 tool_search 激活）：\n${lines.join('\n')}`;
+}
+
+/**
+ * 轻量中英文分词：
+ * - 英文/数字按连续词切分（如 `github_issues` → `github`, `issues`）；
+ * - 中文同时生成二元组（bigram）和单字，兼顾词级精度与短词召回（如“搜索仓库” → `搜索`, `索仓`, `仓库`, `搜`...）。
+ */
+function tokenizeToolQuery(text: string): string[] {
+  const tokens: string[] = [];
+  const lower = text.toLowerCase();
+  let asciiBuf = '';
+  const cjkChars: string[] = [];
+
+  const flushCjk = () => {
+    if (cjkChars.length === 1) {
+      tokens.push(cjkChars[0]);
+    } else if (cjkChars.length > 1) {
+      for (let i = 0; i < cjkChars.length - 1; i++) {
+        tokens.push(cjkChars[i] + cjkChars[i + 1]);
+      }
+      for (const ch of cjkChars) tokens.push(ch);
+    }
+    cjkChars.length = 0;
+  };
+
+  for (const ch of lower) {
+    if (/[a-z0-9]/.test(ch)) {
+      flushCjk();
+      asciiBuf += ch;
+    } else if (/[\u4e00-\u9fff]/.test(ch)) {
+      if (asciiBuf) {
+        tokens.push(asciiBuf);
+        asciiBuf = '';
+      }
+      cjkChars.push(ch);
+    } else {
+      if (asciiBuf) {
+        tokens.push(asciiBuf);
+        asciiBuf = '';
+      }
+      flushCjk();
+    }
+  }
+  if (asciiBuf) tokens.push(asciiBuf);
+  flushCjk();
+
+  return Array.from(new Set(tokens));
+}
+
+/**
+ * 工具相关性打分：
+ * - 工具名精确包含整个查询串直接 +10；
+ * - 分词命中权重：工具名片段（4x）> 工具名子串（2.5x）> searchHint（1.5x）> description（1x）；
+ * - 长度权重：双字/英文词（2）> 中文单字（0.5），抑制单字虚词噪声。
+ */
+function scoreToolMatch(tool: ToolDefinition, rawQueryLower: string, queryTokens: string[]): number {
+  const nameLower = tool.name.toLowerCase();
+  const hintLower = (tool.searchHint || '').toLowerCase();
+  const descLower = (tool.description || '').toLowerCase();
+
+  let score = 0;
+  if (nameLower.includes(rawQueryLower)) score += 10;
+
+  const nameParts = new Set(nameLower.split(/[^a-z0-9]+/).filter(Boolean));
+
+  for (const token of queryTokens) {
+    const weight = token.length >= 2 ? 2 : 0.5;
+    if (nameParts.has(token)) {
+      score += 4 * weight;
+    } else if (nameLower.includes(token)) {
+      score += 2.5 * weight;
+    }
+    if (hintLower.includes(token)) {
+      score += 1.5 * weight;
+    }
+    if (descLower.includes(token)) {
+      score += 1 * weight;
+    }
+  }
+
+  return score;
 }

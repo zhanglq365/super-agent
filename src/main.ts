@@ -11,6 +11,7 @@ import { MockMCPClient } from './tools/mcp-client.js';
 import { SessionStore } from './session/store';
 import { coreRules, deferredTools, PromptBuilder, sessionContext, toolGuide, type PromptContext } from './context/prompt-builder';
 import { estimateMessageTokens } from './context/defense';
+import { ContextGuard } from './context/guard';
 import { UsageTracker } from './usage/tracker';
 import { createToolSearchTool } from './tools/tool-search';
 import { createDispatcher, type CommandContext } from './commands';
@@ -86,14 +87,14 @@ const memoryStore = new MemoryStore(config.memory.dataDir);
 memoryStore.init();
 registry.register(createMemoryTool(memoryStore));
 
-// ── Prompt Builder ────────────────────────────────
+// ── Prompt Builder（静态前缀管道，跨轮次稳定命中 KV Cache） ────────
 const builder = new PromptBuilder()
   .pipe('coreRules', coreRules())
   .pipe('toolGuide', toolGuide())
   .pipe('deferredTools', deferredTools())
   .pipe('memoryContext', memoryContext(memoryStore))
   .pipe('ragContext', ragContext(vectorStore))
-  .pipe('skillContext', () => skillLoader.buildPromptSection(activeSkills))
+  .pipe('skillCatalog', () => skillLoader.buildCatalogSection())
   .pipe('sessionContext', sessionContext());
 
 function makePromptCtx(
@@ -103,7 +104,7 @@ function makePromptCtx(
 ): PromptContext {
   return {
     toolCount: scope.getActiveTools().length,
-    deferredToolSummary: scope.getDeferredToolSummary(),
+    deferredToolSummary: scope.getCatalogDeferredSummary(),
     sessionMessageCount,
     sessionId,
   };
@@ -282,16 +283,22 @@ export async function startAgent() {
   const shouldContinue = process.argv.includes('--continue') || process.argv.includes('-c');
   let messages: ModelMessage[] = [];
   const timestamps = new Map<number, number>();
+  let restoredSummary = '';
 
   if (shouldContinue && store.exists()) {
-    const entries = store.loadEntries();
-    entries.forEach((entry, idx) => {
+    const loaded = store.loadState();
+    restoredSummary = loaded.lastSummary ?? '';
+    loaded.entries.forEach((entry, idx) => {
       messages.push(entry.message);
       const ts = Date.parse(entry.timestamp);
       timestamps.set(idx, Number.isNaN(ts) ? Date.now() : ts);
     });
-    console.log(`  [会话] 已恢复会话 "${config.session.id}"（共 ${messages.length} 条历史消息）`);
+    console.log(
+      `  [会话] 已恢复会话 "${config.session.id}"（共 ${messages.length} 条活跃消息${restoredSummary ? '，含压缩摘要检查点' : ''}）`,
+    );
   }
+
+  const cliGuard = new ContextGuard(undefined, restoredSummary);
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   let shuttingDown = false;
@@ -329,6 +336,7 @@ export async function startAgent() {
         makePromptCtx: () => makePromptCtx(cliScope, config.session.id, messages.length),
         ask,
         memoryStore, vectorStore,
+        contextGuard: cliGuard,
       };
       const handled = dispatch(trimmed, ctx);
       if (handled === 'async') return;
@@ -340,7 +348,9 @@ export async function startAgent() {
       store.append(userMsg);
 
       const currentSystem = builder.build(makePromptCtx(cliScope, config.session.id, messages.length));
-      const beforeLen = messages.length;
+      // 持久化游标：若本轮中途触发了 compaction 检查点，keptMessages 已随检查点整段写入，
+      // 因此需要将游标重置为 keptMessages.length，避免结束时把它们重复 append 到 JSONL 中。
+      let persistedCursor = messages.length;
       const trace = await LocalTraceRecorder.start({
         sessionId: config.session.id,
         model: model?.modelId || config.model.name,
@@ -356,6 +366,12 @@ export async function startAgent() {
             tracker,
             trace,
             sessionId: config.session.id,
+            timestamps,
+            contextGuard: cliGuard,
+            onCompaction: ({ summary, keptMessages }) => {
+              store.appendCompaction(summary, keptMessages);
+              persistedCursor = keptMessages.length;
+            },
           },
         );
         await trace.finish('completed');
@@ -367,10 +383,7 @@ export async function startAgent() {
         return;
       }
 
-
-      const newMessages = messages.slice(beforeLen);
-      const now = Date.now();
-      for (let i = beforeLen; i < messages.length; i++) timestamps.set(i, now);
+      const newMessages = messages.slice(persistedCursor);
       store.appendAll(newMessages);
 
       console.log(`  [Token] ~${estimateMessageTokens(messages)} tokens`);

@@ -4,6 +4,7 @@ import { LoopDetector } from './loop-detection.js';
 import { isRetryable, calculateDelay, sleep } from './retry.js';
 import { UsageTracker, normalizeUsage, type StepUsage } from '../usage/tracker.js';
 import type { LocalTraceRecorder } from '../trace/recorder.js';
+import { ContextGuard, type ContextGuardReport } from '../context/guard.js';
 
 const MAX_STEPS = 30;
 const MAX_RETRIES = 3;
@@ -15,6 +16,7 @@ export type AgentLoopEvent =
   | { type: 'tool-call'; toolCallId: string; toolName: string; input: unknown }
   | { type: 'tool-result'; toolCallId: string; toolName: string; output: unknown }
   | { type: 'loop-detected'; level: 'warning' | 'critical'; message: string }
+  | { type: 'context-compacted'; report: ContextGuardReport }
   | { type: 'retry'; attempt: number; maxRetries: number; delayMs: number; error: unknown }
   | { type: 'step-finish'; step: number; usage: StepUsage; cost?: number }
   | { type: 'stopped'; reason: 'completed' | 'aborted' | 'loop-critical' | 'token-budget' | 'max-steps' };
@@ -31,6 +33,9 @@ export interface AgentLoopOptions {
   /** 达到步数上限前最后一步是否强制总结（禁用工具调用），适用于子 Agent */
   summarizeOnMaxSteps?: boolean;
   detector?: LoopDetector;
+  timestamps?: Map<number, number>;
+  contextGuard?: ContextGuard | false;
+  onCompaction?: (info: { summary: string; keptMessages: ModelMessage[]; compressedCount: number }) => void;
   onEvent?: (event: AgentLoopEvent) => void;
 }
 
@@ -101,6 +106,7 @@ export async function agentLoop(
   let step = 0;
   let totalTokens = 0;
   const detector = opts.detector ?? new LoopDetector();
+  const guard = opts.contextGuard === false ? undefined : (opts.contextGuard ?? new ContextGuard());
   const prefix = tag ? `  ${tag} ` : '';
   const stepLimit = opts.maxSteps ?? MAX_STEPS;
 
@@ -128,6 +134,35 @@ export async function agentLoop(
         role: 'user',
         content: '你已经收集了足够的信息。请直接输出文字总结，不要再调用任何工具。',
       });
+    } else if (guard) {
+      // 每步调用模型前先过水位线守卫：低水位零改动保 KV Cache，软水位清理旧工具输出，硬水位触发摘要
+      const guardReport = await guard.beforeStep({
+        model,
+        messages,
+        system,
+        timestamps: opts.timestamps,
+        signal,
+      });
+      if (guardReport.action !== 'none') {
+        onEvent?.({ type: 'context-compacted', report: guardReport });
+        log(
+          `  [ContextGuard:${guardReport.action}] ~${guardReport.beforeTokens} → ~${guardReport.afterTokens} tokens` +
+            (guardReport.microCleared > 0 ? ` · 清理旧工具输出 ${guardReport.microCleared} 条` : '') +
+            (guardReport.compressedCount > 0 ? ` · 摘要折叠 ${guardReport.compressedCount} 条消息` : ''),
+        );
+        // 触发摘要折叠后通知调用方追加 compaction 检查点，确保重启恢复时不用重读旧历史
+        if (
+          guardReport.action === 'summarized' &&
+          guardReport.summary &&
+          guardReport.keptMessages
+        ) {
+          opts.onCompaction?.({
+            summary: guardReport.summary,
+            keptMessages: guardReport.keptMessages,
+            compressedCount: guardReport.compressedCount,
+          });
+        }
+      }
     }
 
     onEvent?.({ type: 'step-start', step, maxSteps: stepLimit, isSummaryStep });
@@ -246,9 +281,19 @@ export async function agentLoop(
       return;
     }
 
+    // 记录新追加消息的时间戳，供 ContextGuard 软水位的 TTL 修剪使用
+    const startIdx = messages.length;
     messages.push(...stepResponse!.messages);
+    if (opts.timestamps) {
+      const now = Date.now();
+      for (let i = startIdx; i < messages.length; i++) {
+        opts.timestamps.set(i, now);
+      }
+    }
 
     const norm = normalizeUsage(stepUsage);
+    // 用本步 API 返回的真实 Token 数校准水位线估算器
+    guard?.afterStep(norm, stepResponse!.messages);
     await trace?.recordStepCompleted({
       step,
       text: fullText,

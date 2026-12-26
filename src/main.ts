@@ -54,6 +54,7 @@ import type { SpawnContext } from './agents/spawn.js';
 import { loadConfig } from './config/loader';
 import { SuperAgentConfig } from './config/schema';
 import { LocalTraceRecorder } from './trace/recorder';
+import { createAgentApiServer } from './server/api.js';
 
 dotenv.config({ path: ['.env'] });
 
@@ -171,6 +172,7 @@ const gateway = new ChannelGateway({
   registry,
   tracker,
   defaultRole: config.security.defaultRole,
+  enableTrace: true,
   buildSystem: (ctx) =>
     builder.build(
       makePromptCtx(ctx?.scope ?? registry, ctx?.sessionId ?? 'channel', ctx?.messageCount ?? 0),
@@ -384,11 +386,40 @@ export async function startAgent() {
 
   const cliGuard = new ContextGuard(undefined, restoredSummary);
 
+  // 启动可选 HTTP/SSE API 网关
+  let apiServerHandle: ReturnType<ReturnType<typeof createAgentApiServer>['listen']> | undefined;
+  let apiRuntime: ReturnType<typeof createAgentApiServer> | undefined;
+  if (config.server.enabled) {
+    apiRuntime = createAgentApiServer({
+      model,
+      registry,
+      tracker,
+      apiKey: config.server.apiKey || undefined,
+      defaultRole: config.security.defaultRole,
+      approvalTimeoutMs: config.security.approvalTimeoutMs,
+      buildSystem: (ctx) =>
+        builder.build(
+          makePromptCtx(ctx?.scope ?? registry, ctx?.sessionId ?? 'http', ctx?.messageCount ?? 0),
+        ),
+      checkReady: () => ({
+        ready: Boolean(model),
+        checks: {
+          model: { ok: Boolean(model) },
+          rag: { ok: true, detail: `${vectorStore.size()} chunks` },
+        },
+      }),
+    });
+    apiServerHandle = apiRuntime.listen(config.server.port, config.server.host);
+    console.log(`  ✓ HTTP/SSE API 网关已启动 → http://${config.server.host}:${config.server.port}`);
+  }
+
   let shuttingDown = false;
 
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    apiRuntime?.cancelAllRuns();
+    apiServerHandle?.close();
     cronService.stop();
     await gateway.stopAll();
     await pluginManager.unloadAll();

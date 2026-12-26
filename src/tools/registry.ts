@@ -10,12 +10,16 @@ import {
   type ApprovalProvider,
 } from '../security/approval.js';
 
+import type { LocalTraceRecorder } from '../trace/recorder.js';
+
 export interface ToolExecutionContext {
   sessionId?: string;
   role: Role;
   depth: number;
   signal?: AbortSignal;
   workspaceRoot?: string;
+  trace?: LocalTraceRecorder;
+  parentSpanId?: string;
   scope: ToolScope;
 }
 
@@ -37,6 +41,8 @@ export interface ToolFormatOptions {
   skipLock?: boolean;
   signal?: AbortSignal;
   sessionId?: string;
+  trace?: LocalTraceRecorder;
+  parentSpanId?: string;
 }
 
 export interface ChildScopeOptions {
@@ -399,6 +405,9 @@ export class SessionToolScope implements ToolScope {
         description: tool.description,
         inputSchema: jsonSchema(tool.parameters as any),
         execute: async (input: any) => {
+          if (options.signal?.aborted) {
+            return '[已取消] 任务已中断，跳过工具执行';
+          }
           let approvalReason: string | undefined;
 
           // 1. Bash 风险检测
@@ -456,6 +465,15 @@ export class SessionToolScope implements ToolScope {
             }
           }
 
+          const toolSpan = options.trace
+            ? await options.trace.startSpan({
+                name: toolName,
+                kind: 'tool',
+                parentSpanId: options.parentSpanId,
+                attributes: { sessionId: options.sessionId ?? scope.sessionId, depth: scope.depth },
+              })
+            : undefined;
+
           if (!options.skipLock) {
             if (isSafe) {
               await scope.lock.acquireConcurrent();
@@ -470,6 +488,8 @@ export class SessionToolScope implements ToolScope {
               depth: scope.depth,
               signal: options.signal,
               workspaceRoot: scope.workspaceRoot,
+              trace: options.trace,
+              parentSpanId: toolSpan?.spanId ?? options.parentSpanId,
               scope,
             };
             const raw = await executeFn(input, execCtx);
@@ -484,7 +504,11 @@ export class SessionToolScope implements ToolScope {
               }
             }
 
+            await toolSpan?.end({ status: 'completed', attributes: { outputChars: output.length } });
             return output;
+          } catch (err) {
+            await toolSpan?.end({ status: 'failed', error: err });
+            throw err;
           } finally {
             if (!options.skipLock) {
               if (isSafe) {

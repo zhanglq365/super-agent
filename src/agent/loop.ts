@@ -27,6 +27,8 @@ export interface AgentLoopOptions {
   maxSteps?: number;
   signal?: AbortSignal;
   trace?: LocalTraceRecorder;
+  /** 父级 Span ID，用于将子 Agent 或工具触发的 agentLoop 挂接到同一棵 Trace 树下 */
+  parentSpanId?: string;
   sessionId?: string;
   /** 为 true 时抑制终端 stdout/console 直接打印，适用于后台通道、并发任务与静默测试 */
   silent?: boolean;
@@ -166,7 +168,15 @@ export async function agentLoop(
     }
 
     onEvent?.({ type: 'step-start', step, maxSteps: stepLimit, isSummaryStep });
-    await trace?.recordStepStarted({ step, system, messages });
+    const stepSpan = trace
+      ? await trace.startSpan({
+          name: `step-${step}`,
+          kind: 'llm',
+          parentSpanId: opts.parentSpanId,
+          attributes: { step, isSummaryStep, messageCount: messages.length },
+        })
+      : undefined;
+    await trace?.recordStepStarted({ step, system, messages, parentSpanId: opts.parentSpanId });
 
     let hasToolCall = false;
     let fullText = '';
@@ -180,7 +190,12 @@ export async function agentLoop(
         const result = streamText({
           model,
           system,
-          tools: scope.toAISDKFormat({ signal, sessionId }),
+          tools: scope.toAISDKFormat({
+            signal,
+            sessionId,
+            trace,
+            parentSpanId: stepSpan?.spanId ?? opts.parentSpanId,
+          }),
           toolChoice: isSummaryStep ? 'none' : 'auto',
           messages,
           maxRetries: 0,
@@ -262,6 +277,10 @@ export async function agentLoop(
       } catch (error) {
         await trace?.recordAttemptError(step, attempt, error);
         if (signal?.aborted || attempt > MAX_RETRIES || !isRetryable(error as Error)) {
+          await stepSpan?.end({
+            status: signal?.aborted ? 'cancelled' : 'failed',
+            error,
+          });
           throw error;
         }
         const delay = calculateDelay(attempt);
@@ -294,11 +313,20 @@ export async function agentLoop(
     const norm = normalizeUsage(stepUsage);
     // 用本步 API 返回的真实 Token 数校准水位线估算器
     guard?.afterStep(norm, stepResponse!.messages);
+    await stepSpan?.end({
+      status: 'completed',
+      attributes: {
+        inputTokens: norm.inputTokens,
+        outputTokens: norm.outputTokens,
+        cacheReadTokens: norm.cacheReadTokens,
+      },
+    });
     await trace?.recordStepCompleted({
       step,
       text: fullText,
       outputMessages: stepResponse!.messages,
       usage: norm,
+      parentSpanId: opts.parentSpanId,
     });
     const stepRecord = tracker?.record(model?.modelId || 'mock-model', norm);
     onEvent?.({ type: 'step-finish', step, usage: norm, cost: stepRecord?.cost });

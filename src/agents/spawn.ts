@@ -3,6 +3,7 @@ import type { ToolScope } from '../tools/registry.js';
 import type { SubAgentRegistry } from './registry.js';
 import type { SpawnRequest } from './types.js';
 import type { UsageTracker } from '../usage/tracker.js';
+import type { LocalTraceRecorder } from '../trace/recorder.js';
 import { agentLoop } from '../agent/loop.js';
 
 export interface SystemPromptBuildContext {
@@ -18,6 +19,8 @@ export interface SpawnContext {
   buildSystem: (ctx?: SystemPromptBuildContext) => string;
   currentDepth: number;
   tracker?: UsageTracker;
+  trace?: LocalTraceRecorder;
+  parentSpanId?: string;
   signal?: AbortSignal;
   sessionId?: string;
   silent?: boolean;
@@ -101,6 +104,15 @@ export async function spawnAgent(
 
   const messages: ModelMessage[] = [{ role: 'user', content: request.task }];
 
+  const subSpan = ctx.trace
+    ? await ctx.trace.startSpan({
+        name: `subagent:${runId}`,
+        kind: 'subagent',
+        parentSpanId: ctx.parentSpanId,
+        attributes: { task: request.task.slice(0, 120), depth: nextDepth },
+      })
+    : undefined;
+
   try {
     const baseSystem = ctx.buildSystem({
       scope: childScope,
@@ -114,6 +126,8 @@ export async function spawnAgent(
 
     await agentLoop(ctx.model, childScope, messages, system, {
       tracker: ctx.tracker,
+      trace: ctx.trace,
+      parentSpanId: subSpan?.spanId ?? ctx.parentSpanId,
       tag,
       maxSteps: SUB_AGENT_MAX_STEPS,
       signal: combinedSignal,
@@ -128,6 +142,7 @@ export async function spawnAgent(
 
     const result = extractLastAssistantText(messages) ?? '(无输出)';
     ctx.agentRegistry.complete(runId, result);
+    await subSpan?.end({ status: 'completed', attributes: { resultChars: result.length } });
     if (!ctx.silent) {
       console.log(`  ${tag} 完成 ✓ (${result.length} 字符)`);
     }
@@ -143,6 +158,10 @@ export async function spawnAgent(
         : (err?.message || String(err));
 
     ctx.agentRegistry.fail(runId, errorMsg);
+    await subSpan?.end({
+      status: isAbort ? 'cancelled' : 'failed',
+      error: errorMsg,
+    });
     if (!ctx.silent) {
       console.log(`  ${tag} ${isTimeout ? '超时' : isParentCancel ? '已取消' : '失败'} ✗: ${errorMsg}`);
     }

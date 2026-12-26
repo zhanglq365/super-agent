@@ -36,6 +36,8 @@ export function createSpawnTool(
         currentDepth: execCtx?.depth ?? baseCtx.currentDepth,
         signal: execCtx?.signal ?? baseCtx.signal,
         sessionId: execCtx?.sessionId ?? baseCtx.sessionId,
+        trace: execCtx?.trace ?? baseCtx.trace,
+        parentSpanId: execCtx?.parentSpanId ?? baseCtx.parentSpanId,
       };
 
       if (input.tasks && input.tasks.length > 0) {

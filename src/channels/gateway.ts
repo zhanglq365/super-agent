@@ -6,6 +6,8 @@ import type { Role } from '../security/roles.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import { SessionManager } from '../session/manager.js';
 import { agentLoop } from '../agent/loop.js';
+import { LocalTraceRecorder } from '../trace/recorder.js';
+import { runWithLogContext } from '../observability/logger.js';
 
 export interface GatewayOptions {
   model: any;
@@ -13,6 +15,8 @@ export interface GatewayOptions {
   buildSystem: (ctx?: SystemPromptBuildContext) => string;
   sessionManager?: SessionManager;
   baseDir?: string;
+  traceDir?: string;
+  enableTrace?: boolean;
   defaultRole?: Role;
   persistSessions?: boolean;
   tracker?: UsageTracker;
@@ -136,27 +140,45 @@ export class ChannelGateway {
         let persistedCursor = session.messages.length;
         const ac = new AbortController();
         session.activeAbort = ac;
+        const trace = this.options.enableTrace
+          ? await LocalTraceRecorder.start({
+              directory: this.options.traceDir,
+              sessionId: sessionKey,
+              model: this.options.model?.modelId || 'unknown',
+              channel: channelName,
+            })
+          : undefined;
 
         try {
-          await agentLoop(
-            this.options.model,
-            session.toolScope,
-            session.messages,
-            system,
-            {
-              tracker: this.options.tracker,
-              tag: `[${sessionKey}]`,
-              signal: ac.signal,
-              sessionId: sessionKey,
-              silent: this.options.silent,
-              timestamps: session.timestamps,
-              contextGuard: session.contextGuard,
-              onCompaction: ({ summary, keptMessages }) => {
-                session.store?.appendCompaction(summary, keptMessages);
-                persistedCursor = keptMessages.length;
-              },
+          await runWithLogContext(
+            { traceId: trace?.traceId, sessionId: sessionKey, channel: channelName },
+            async () => {
+              await agentLoop(
+                this.options.model,
+                session.toolScope,
+                session.messages,
+                system,
+                {
+                  tracker: this.options.tracker,
+                  trace,
+                  tag: `[${sessionKey}]`,
+                  signal: ac.signal,
+                  sessionId: sessionKey,
+                  silent: this.options.silent,
+                  timestamps: session.timestamps,
+                  contextGuard: session.contextGuard,
+                  onCompaction: ({ summary, keptMessages }) => {
+                    session.store?.appendCompaction(summary, keptMessages);
+                    persistedCursor = keptMessages.length;
+                  },
+                },
+              );
             },
           );
+          await trace?.finish('completed');
+        } catch (err) {
+          await trace?.finish('failed', err);
+          throw err;
         } finally {
           if (session.activeAbort === ac) {
             session.activeAbort = undefined;

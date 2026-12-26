@@ -80,12 +80,20 @@ export const UsageConfigSchema = z.object({
   trackingFile: z.string().default('.usage/today.jsonl'),
 });
 
+export const ServerConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  host: z.string().default('127.0.0.1'),
+  port: z.number().min(1).max(65535).default(3001),
+  apiKey: z.string().default(''),
+});
+
 export const SuperAgentConfigSchema = z.object({
   version: z.string().default('1.0'),
   model: ModelConfigSchema.prefault({}),
   plugins: z.array(PluginConfigSchema).default([]),
   mcpServers: z.array(McpServerConfigSchema).default([]),
   channels: ChannelConfigSchema.prefault({}),
+  server: ServerConfigSchema.prefault({}),
   agents: AgentConfigSchema.prefault({}),
   security: SecurityConfigSchema.prefault({}),
   memory: MemoryConfigSchema.prefault({}),

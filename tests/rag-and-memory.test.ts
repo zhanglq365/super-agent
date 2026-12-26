@@ -7,6 +7,7 @@ import {
   SqliteVectorStore,
   buildSafeFtsQuery,
 } from '../src/rag/sqlite-store.js';
+import { KnowledgeBase } from '../src/rag/knowledge-base.js';
 import {
   clearEmbedCache,
   createDashScopeEmbedder,
@@ -287,5 +288,37 @@ test('分层长期记忆隔离：全局共享（project/reference）与用户私
       query: 'Alice 简洁回复',
     });
     assert.match(aliceSearch, /reply-style/);
+  });
+});
+
+test('KnowledgeBase 深模块：绑定存储与向量器，支持增量同步、混合检索与 createRagTools(kb)', async () => {
+  await withTempDir(async (dir) => {
+    const kb = KnowledgeBase.create({
+      dbPath: join(dir, 'kb.db'),
+      dimensions: 128,
+    });
+    try {
+      const sync1 = await kb.syncDocument(
+        'guide.md',
+        '# 部署手册\n\n生产环境必须配置 SUPER_AGENT_API_KEY 并开启 WAL 模式。\n',
+      );
+      assert.equal(sync1.status, 'added');
+      assert.ok(kb.size() >= 1);
+      assert.deepEqual(kb.sources(), ['guide.md']);
+
+      const hits = await kb.search('SUPER_AGENT_API_KEY WAL', 3);
+      assert.ok(hits.length >= 1);
+      assert.match(hits[0].chunk.text, /SUPER_AGENT_API_KEY/);
+
+      const [, ragSearch] = createRagTools(kb);
+      const toolOut = await ragSearch.execute({ query: 'SUPER_AGENT_API_KEY', top_k: 2 });
+      assert.match(String(toolOut), /guide\.md/);
+
+      const removed = kb.deleteBySource('guide.md');
+      assert.ok(removed >= 1);
+      assert.equal(kb.size(), 0);
+    } finally {
+      kb.close();
+    }
   });
 });

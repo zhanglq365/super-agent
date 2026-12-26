@@ -1,6 +1,10 @@
 import { extractUserIdFromSession, type MemoryStore } from '../memory/store.js';
-import { SqliteVectorStore } from '../rag/sqlite-store.js';
 import type { PromptContext } from './prompt-builder.js';
+
+export interface KnowledgeBaseSummarySource {
+  size(): number;
+  sources(): string[];
+}
 
 /**
  * 按会话推导出的 userId 构建隔离的记忆提示词片段，
@@ -13,11 +17,11 @@ export function memoryContext(memoryStore: MemoryStore): (ctx: PromptContext) =>
   };
 }
 
-export function ragContext(vectorStore: SqliteVectorStore): (ctx: PromptContext) => string | null {
+export function ragContext(kb: KnowledgeBaseSummarySource): (ctx: PromptContext) => string | null {
   return () => {
-    const size = vectorStore.size();
+    const size = kb.size();
     if (size === 0) return null;
-    const sources = vectorStore.sources();
+    const sources = kb.sources();
     return `[知识库] 已导入 ${size} 个文档片段（来源: ${sources.join(', ')}）。使用 rag_search 工具搜索知识库，回答时请保留片段的引用出处（如 [source#section:L10-L25]）。`;
   };
 }

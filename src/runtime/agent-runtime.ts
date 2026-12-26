@@ -23,8 +23,8 @@ import { UsageTracker } from '../usage/tracker.js';
 import { createToolSearchTool } from '../tools/tool-search.js';
 import { MemoryStore } from '../memory/store.js';
 import { createMemoryTool } from '../tools/memory-tools.js';
-import { createDashScopeEmbedder, createMockEmbedder } from '../rag/embedder.js';
-import { SqliteVectorStore } from '../rag/sqlite-store.js';
+import { KnowledgeBase } from '../rag/knowledge-base.js';
+import type { SqliteVectorStore } from '../rag/sqlite-store.js';
 import { createRagTools } from '../tools/rag-tools.js';
 import { memoryContext, ragContext } from '../context/prompt-pipes.js';
 import { SkillLoader } from '../skills/loader.js';
@@ -142,6 +142,7 @@ export interface AgentRuntime {
   readonly registry: ToolRegistry;
   readonly sessionManager: SessionManager;
   readonly turnRunner: TurnRunner;
+  readonly knowledgeBase: KnowledgeBase;
   readonly vectorStore: SqliteVectorStore;
   readonly memoryStore: MemoryStore;
   readonly builder: PromptBuilder;
@@ -211,19 +212,16 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
   registry.register(...allTools);
   registry.register(createToolSearchTool());
 
-  // ── RAG ─────────────────────────────────────
-  const vectorStore = new SqliteVectorStore(dbPath, {
+  // ── RAG (KnowledgeBase 深模块) ───────────────
+  const knowledgeBase = KnowledgeBase.create({
+    dbPath,
     dimensions: config.rag.embeddingDims,
     batchSize: config.rag.batchSize,
+    apiKey: process.env.DASHSCOPE_API_KEY,
   });
-  const embedFn = process.env.DASHSCOPE_API_KEY
-    ? createDashScopeEmbedder(process.env.DASHSCOPE_API_KEY, {
-        dimensions: config.rag.embeddingDims,
-        batchSize: config.rag.batchSize,
-      })
-    : createMockEmbedder(config.rag.embeddingDims);
+  const vectorStore = knowledgeBase.store;
   if (config.rag.enabled) {
-    registry.register(...createRagTools(vectorStore, embedFn));
+    registry.register(...createRagTools(knowledgeBase));
   }
 
   // ── Memory ──────────────────────────────────
@@ -242,7 +240,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     .pipe('toolGuide', toolGuide())
     .pipe('deferredTools', deferredTools())
     .pipe('memoryContext', memoryContext(memoryStore))
-    .pipe('ragContext', ragContext(vectorStore))
+    .pipe('ragContext', ragContext(knowledgeBase))
     .pipe('skillCatalog', () => skillLoader.buildCatalogSection())
     .pipe('sessionContext', sessionContext());
 
@@ -484,7 +482,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     if (startOpts.syncDocs ?? true) {
       const docsDir = config.rag.docsDir;
       if (config.rag.enabled && fs.existsSync(docsDir)) {
-        const summary = await vectorStore.syncDirectory(docsDir, embedFn);
+        const summary = await knowledgeBase.syncDirectory(docsDir);
         if (
           !options.silent &&
           (summary.added.length > 0 || summary.updated.length > 0 || summary.removed.length > 0)
@@ -517,7 +515,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     await pluginManager.unloadAll();
     await registry.closeAllMCP();
     await tracker.flush();
-    vectorStore.close();
+    knowledgeBase.close();
   };
 
   return {
@@ -528,6 +526,7 @@ export function createAgentRuntime(options: CreateAgentRuntimeOptions = {}): Age
     registry,
     sessionManager,
     turnRunner,
+    knowledgeBase,
     vectorStore,
     memoryStore,
     builder,

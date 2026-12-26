@@ -5,9 +5,61 @@ import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 import { chunkDocument, type Chunk } from './chunker.js';
-import type { StoredChunk } from './store.js';
-import { DIMS, embed, type EmbeddingFn } from './embedder.js';
-import { mmrSelect, type SearchResult } from './search.js';
+import { cosineSimilarity, DIMS, embed, type EmbeddingFn } from './embedder.js';
+
+export interface StoredChunk extends Chunk {
+  embedding: number[];
+  addedAt: number;
+}
+
+export interface SearchResult {
+  chunk: StoredChunk;
+  score: number;
+  vectorScore: number;
+  keywordScore: number;
+}
+
+const MMR_LAMBDA = 0.7;
+
+export function mmrSelect(results: SearchResult[], topK: number): SearchResult[] {
+  if (results.length <= topK) return results;
+
+  const selected: SearchResult[] = [results[0]];
+  const remaining = results.slice(1);
+
+  while (selected.length < topK && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestMmr = -Infinity;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const relevance = remaining[i].score;
+      const maxSim = Math.max(
+        ...selected.map(s => jaccardSimilarity(s.chunk.text, remaining[i].chunk.text)),
+      );
+      const mmr = MMR_LAMBDA * relevance - (1 - MMR_LAMBDA) * maxSim;
+      if (mmr > bestMmr) {
+        bestMmr = mmr;
+        bestIdx = i;
+      }
+    }
+
+    selected.push(remaining[bestIdx]);
+    remaining.splice(bestIdx, 1);
+  }
+
+  return selected;
+}
+
+function jaccardSimilarity(a: string, b: string): number {
+  const setA = new Set(tokenizeForFts(a));
+  const setB = new Set(tokenizeForFts(b));
+  let intersection = 0;
+  for (const token of setA) {
+    if (setB.has(token)) intersection++;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
 
 export type RerankerFn = (
   query: string,
@@ -437,7 +489,7 @@ export class SqliteVectorStore {
     return rows.map(r => {
       const embedding = JSON.parse(r.embedding) as number[];
       // 使用真实余弦相似度作为原始相关度（比 1 - L2 distance 更直观稳定，取值 [-1, 1]）
-      const rawCos = computeCosine(queryEmbedding, embedding);
+      const rawCos = cosineSimilarity(queryEmbedding, embedding);
       return {
         chunk: {
           id: r.id,
@@ -594,18 +646,4 @@ export class SqliteVectorStore {
     // MMR 去重，避免返回高度雷同的相邻片段
     return mmrSelect(filtered, topK);
   }
-}
-
-function computeCosine(a: number[], b: number[]): number {
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  const len = Math.min(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom === 0 ? 0 : dot / denom;
 }

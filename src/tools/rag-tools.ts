@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import type { ToolDefinition, ToolExecutionContext } from './registry.js';
 import { formatChunkCitation } from '../rag/chunker.js';
 import type { EmbeddingFn } from '../rag/embedder.js';
+import { KnowledgeBase } from '../rag/knowledge-base.js';
 import type { HybridSearchOptions, RerankerFn, SqliteVectorStore } from '../rag/sqlite-store.js';
 import { resolveWorkspacePath } from '../security/sandbox.js';
 
@@ -13,10 +14,28 @@ export interface RagToolsOptions {
 }
 
 export function createRagTools(
+  knowledgeBase: KnowledgeBase,
+  options?: RagToolsOptions,
+): ToolDefinition[];
+export function createRagTools(
   vectorStore: SqliteVectorStore,
   embedFn: EmbeddingFn,
-  options: RagToolsOptions = {},
+  options?: RagToolsOptions,
+): ToolDefinition[];
+export function createRagTools(
+  kbOrStore: KnowledgeBase | SqliteVectorStore,
+  embedFnOrOptions?: EmbeddingFn | RagToolsOptions,
+  maybeOptions: RagToolsOptions = {},
 ): ToolDefinition[] {
+  const kb =
+    kbOrStore instanceof KnowledgeBase
+      ? kbOrStore
+      : new KnowledgeBase(kbOrStore, embedFnOrOptions as EmbeddingFn);
+  const options: RagToolsOptions =
+    kbOrStore instanceof KnowledgeBase
+      ? ((embedFnOrOptions as RagToolsOptions | undefined) ?? {})
+      : maybeOptions;
+
   const ragIngestTool: ToolDefinition = {
     name: 'rag_ingest',
     description:
@@ -36,12 +55,12 @@ export function createRagTools(
           mustExist: true,
         });
         const text = await fs.readFile(resolvedPath, 'utf-8');
-        const sync = await vectorStore.syncDocument(relativePath, text, embedFn);
+        const sync = await kb.syncDocument(relativePath, text);
         if (sync.status === 'unchanged') {
-          return `文档 "${relativePath}" 内容未变化，已跳过重复导入（${sync.chunkCount} 个片段，知识库共 ${vectorStore.size()} 个片段）。`;
+          return `文档 "${relativePath}" 内容未变化，已跳过重复导入（${sync.chunkCount} 个片段，知识库共 ${kb.size()} 个片段）。`;
         }
         const verb = sync.status === 'updated' ? '已增量更新' : '已导入';
-        return `${verb} ${sync.chunkCount} 个文档片段（来源: ${relativePath}）。知识库共 ${vectorStore.size()} 个片段。`;
+        return `${verb} ${sync.chunkCount} 个文档片段（来源: ${relativePath}）。知识库共 ${kb.size()} 个片段。`;
       } catch (e: any) {
         return `导入失败: ${e.message}`;
       }
@@ -65,13 +84,13 @@ export function createRagTools(
     isReadOnly: true,
     maxResultChars: 8_000,
     execute: async ({ query, top_k }: { query: string; top_k?: number }) => {
-      if (vectorStore.size() === 0) return '知识库为空，请先使用 rag_ingest 导入文档。';
+      if (kb.size() === 0) return '知识库为空，请先使用 rag_ingest 导入文档。';
 
       const searchOpts: HybridSearchOptions = {
         reranker: options.reranker,
         minVectorScore: options.minVectorScore,
       };
-      const results = await vectorStore.hybridSearch(embedFn, query, top_k || 5, searchOpts);
+      const results = await kb.search(query, top_k || 5, searchOpts);
       if (results.length === 0) {
         return `知识库中未找到与 "${query}" 高相关的内容，请勿凭空编造。`;
       }

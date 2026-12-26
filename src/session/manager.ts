@@ -33,6 +33,10 @@ export class KeyedSerialQueue {
     }
   }
 
+  has(key: string): boolean {
+    return this.tails.has(key);
+  }
+
   get activeKeyCount(): number {
     return this.tails.size;
   }
@@ -46,6 +50,7 @@ export interface ManagedSession {
   messages: ModelMessage[];
   readonly timestamps: Map<number, number>;
   activeAbort?: AbortController;
+  lastAccessedAt: number;
 }
 
 export interface SessionManagerOptions {
@@ -54,7 +59,14 @@ export interface SessionManagerOptions {
   defaultRole?: Role;
   persist?: boolean;
   contextGuardConfig?: Partial<ContextGuardConfig>;
+  /** 内存最多驻留的会话数（默认 500；超出后按 LRU 淘汰空闲会话，持久化会话下次自动从磁盘恢复） */
+  maxSessions?: number;
+  /** 空闲会话内存 TTL（毫秒，默认 30 分钟；0 表示不按时间淘汰） */
+  sessionTtlMs?: number;
 }
+
+const DEFAULT_MAX_SESSIONS = 500;
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
 
 export class SessionManager {
   private sessions = new Map<string, ManagedSession>();
@@ -64,6 +76,8 @@ export class SessionManager {
   private readonly defaultRole?: Role;
   private readonly persist: boolean;
   private readonly contextGuardConfig?: Partial<ContextGuardConfig>;
+  private readonly maxSessions: number;
+  private readonly sessionTtlMs: number;
 
   constructor(options: SessionManagerOptions) {
     this.registry = options.registry;
@@ -71,11 +85,55 @@ export class SessionManager {
     this.defaultRole = options.defaultRole;
     this.persist = options.persist ?? true;
     this.contextGuardConfig = options.contextGuardConfig;
+    this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   }
 
-  getOrCreate(sessionId: string, role?: Role): ManagedSession {
+  private touch(sessionId: string, session: ManagedSession, now = Date.now()): void {
+    session.lastAccessedAt = now;
+    // 通过 delete + set 维护 Map 的 LRU 顺序（头部最久未访问，尾部最新访问）
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, session);
+  }
+
+  /**
+   * 淘汰超期或超出容量上限的空闲会话（绝不驱逐正在队列中或运行中的会话）。
+   */
+  evictIdleSessions(now = Date.now()): number {
+    let evicted = 0;
+    const canEvict = (id: string, s: ManagedSession) =>
+      !s.activeAbort && !this.queue.has(id);
+
+    if (this.sessionTtlMs > 0) {
+      for (const [id, session] of this.sessions) {
+        if (now - session.lastAccessedAt >= this.sessionTtlMs && canEvict(id, session)) {
+          this.sessions.delete(id);
+          evicted++;
+        }
+      }
+    }
+
+    if (this.maxSessions > 0 && this.sessions.size > this.maxSessions) {
+      for (const [id, session] of this.sessions) {
+        if (this.sessions.size <= this.maxSessions) break;
+        if (canEvict(id, session)) {
+          this.sessions.delete(id);
+          evicted++;
+        }
+      }
+    }
+
+    return evicted;
+  }
+
+  getOrCreate(sessionId: string, role?: Role, now = Date.now()): ManagedSession {
     let session = this.sessions.get(sessionId);
-    if (session) return session;
+    if (session) {
+      this.touch(sessionId, session, now);
+      return session;
+    }
+
+    this.evictIdleSessions(now);
 
     const store = this.persist ? new SessionStore(sessionId, this.baseDir) : undefined;
     const loaded = store ? store.loadState() : { entries: [] };
@@ -85,7 +143,7 @@ export class SessionManager {
     loaded.entries.forEach((entry, idx) => {
       messages.push(entry.message);
       const parsedTs = Date.parse(entry.timestamp);
-      timestamps.set(idx, Number.isNaN(parsedTs) ? Date.now() : parsedTs);
+      timestamps.set(idx, Number.isNaN(parsedTs) ? now : parsedTs);
     });
 
     const toolScope = this.registry.createScope({
@@ -101,13 +159,19 @@ export class SessionManager {
       contextGuard,
       messages,
       timestamps,
+      lastAccessedAt: now,
     };
     this.sessions.set(sessionId, session);
+    this.evictIdleSessions(now);
     return session;
   }
 
   get(sessionId: string): ManagedSession | undefined {
     return this.sessions.get(sessionId);
+  }
+
+  get sessionCount(): number {
+    return this.sessions.size;
   }
 
   async runExclusive<T>(

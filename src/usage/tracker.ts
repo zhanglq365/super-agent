@@ -36,6 +36,8 @@ export const PRICE_TABLE: Record<string, ModelPricing> = {
   'gemini-3-flash': { input: 0.30, output: 1.20, cacheWrite: 0.30, cacheRead: 0.075 },
   // 国产
   'deepseek-v3-2': { input: 0.27, output: 1.10, cacheWrite: 0.27, cacheRead: 0.027 },
+  'qwen-plus-latest': { input: 0.40, output: 1.20, cacheWrite: 0.40, cacheRead: 0.08 },
+  'qwen-turbo-latest': { input: 0.05, output: 0.20, cacheWrite: 0.05, cacheRead: 0.01 },
   'qwen3-6-plus': { input: 0.40, output: 1.20, cacheWrite: 0.40, cacheRead: 0.04 },
   'kimi-k2-6': { input: 0.60, output: 2.50, cacheWrite: 0.60, cacheRead: 0.15 },
   'doubao-2-0-pro': { input: 0.30, output: 0.90, cacheWrite: 0.30, cacheRead: 0.12 },
@@ -56,13 +58,26 @@ export interface StepRecord extends StepUsage {
   cost: number;
 }
 
+const DEFAULT_MAX_IN_MEMORY_STEPS = 2_000;
+
 export class UsageTracker {
   private steps: StepRecord[] = [];
   private logPathTemplate?: string;
   private writeChain: Promise<void> = Promise.resolve();
+  private readonly maxInMemorySteps: number;
 
-  constructor(logPath?: string) {
+  // 累计统计独立于滑动窗口 steps[]，即使裁剪旧明细后 totals() 仍保持准确
+  private totalSteps = 0;
+  private totalInputTokens = 0;
+  private totalOutputTokens = 0;
+  private totalCacheReadTokens = 0;
+  private totalCacheWriteTokens = 0;
+  private totalCost = 0;
+  private totalBaselineCost = 0;
+
+  constructor(logPath?: string, maxInMemorySteps = DEFAULT_MAX_IN_MEMORY_STEPS) {
     this.logPathTemplate = logPath;
+    this.maxInMemorySteps = Math.max(1, maxInMemorySteps);
     if (logPath) mkdirSync(dirname(this.resolveLogPath()), { recursive: true });
   }
 
@@ -89,6 +104,19 @@ export class UsageTracker {
     const now = new Date();
     const record: StepRecord = { ts: now.getTime(), model, cost, ...usage };
     this.steps.push(record);
+    if (this.steps.length > this.maxInMemorySteps) {
+      this.steps.splice(0, this.steps.length - this.maxInMemorySteps);
+    }
+
+    const p = PRICE_TABLE[model] || PRICE_TABLE['mock-model'];
+    const inputLike = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+    this.totalSteps += 1;
+    this.totalInputTokens += usage.inputTokens;
+    this.totalOutputTokens += usage.outputTokens;
+    this.totalCacheReadTokens += usage.cacheReadTokens;
+    this.totalCacheWriteTokens += usage.cacheWriteTokens;
+    this.totalCost += cost;
+    this.totalBaselineCost += (inputLike * p.input + usage.outputTokens * p.output) / 1_000_000;
 
     if (this.logPathTemplate) {
       const targetPath = this.resolveLogPath(now);
@@ -109,30 +137,24 @@ export class UsageTracker {
   }
 
   totals() {
-    const t = this.steps.reduce(
-      (a, s) => ({
-        inputTokens: a.inputTokens + s.inputTokens,
-        outputTokens: a.outputTokens + s.outputTokens,
-        cacheReadTokens: a.cacheReadTokens + s.cacheReadTokens,
-        cacheWriteTokens: a.cacheWriteTokens + s.cacheWriteTokens,
-        cost: a.cost + s.cost,
-      }),
-      { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 },
-    );
-    const totalInputLike = t.inputTokens + t.cacheReadTokens + t.cacheWriteTokens;
-    const hitRate = totalInputLike > 0 ? t.cacheReadTokens / totalInputLike : 0;
-    // 没有 cache 时的"假想成本"：把所有 input-like token 当成 miss 全付
-    const baselineCost = (() => {
-      let c = 0;
-      for (const s of this.steps) {
-        const p = PRICE_TABLE[s.model] || PRICE_TABLE['mock-model'];
-        const inputLike = s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens;
-        c += (inputLike * p.input) / 1_000_000;
-        c += (s.outputTokens * p.output) / 1_000_000;
-      }
-      return c;
-    })();
-    return { ...t, hitRate, baselineCost, savedCost: baselineCost - t.cost, steps: this.steps.length };
+    const totalInputLike =
+      this.totalInputTokens + this.totalCacheReadTokens + this.totalCacheWriteTokens;
+    const hitRate = totalInputLike > 0 ? this.totalCacheReadTokens / totalInputLike : 0;
+    return {
+      inputTokens: this.totalInputTokens,
+      outputTokens: this.totalOutputTokens,
+      cacheReadTokens: this.totalCacheReadTokens,
+      cacheWriteTokens: this.totalCacheWriteTokens,
+      cost: this.totalCost,
+      hitRate,
+      baselineCost: this.totalBaselineCost,
+      savedCost: this.totalBaselineCost - this.totalCost,
+      steps: this.totalSteps,
+    };
+  }
+
+  get inMemoryStepCount(): number {
+    return this.steps.length;
   }
 
   recent(n: number): StepRecord[] {

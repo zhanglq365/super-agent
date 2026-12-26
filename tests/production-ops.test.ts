@@ -15,6 +15,8 @@ import {
 } from '../src/security/guardrails.js';
 import { agentLoop } from '../src/agent/loop.js';
 import { ToolRegistry } from '../src/tools/registry.js';
+import { SessionManager } from '../src/session/manager.js';
+import { SubAgentRegistry } from '../src/agents/registry.js';
 import { createAgentApiServer } from '../src/server/api.js';
 import { createScriptedModel } from './helpers/scripted-model.js';
 
@@ -227,4 +229,72 @@ test('HTTP 服务优雅停机排水（Graceful Drain）与出站脱敏/限流集
     assert.match(sseBody, /\[REDACTED\]/);
     assert.doesNotMatch(sseBody, /sk-1234567890/);
   });
+});
+
+test('P1-1 长期运行内存有界性：SessionManager / FinOpsGuard / UsageTracker / SubAgentRegistry 自动淘汰', () => {
+  // 1. SessionManager LRU + TTL 淘汰，且绝不驱逐运行中会话
+  const registry = new ToolRegistry();
+  const sm = new SessionManager({
+    registry,
+    persist: false,
+    maxSessions: 2,
+    sessionTtlMs: 1_000,
+  });
+
+  const t0 = 10_000;
+  const s1 = sm.getOrCreate('s1', undefined, t0);
+  s1.activeAbort = new AbortController(); // s1 正在运行，不可被淘汰
+  sm.getOrCreate('s2', undefined, t0 + 100);
+  sm.getOrCreate('s3', undefined, t0 + 200);
+  // 超出 maxSessions=2 时，s1 在运行中不能删，应淘汰空闲最久的 s2
+  assert.equal(sm.sessionCount, 2);
+  assert.ok(sm.get('s1'));
+  assert.equal(sm.get('s2'), undefined);
+  assert.ok(sm.get('s3'));
+
+  // 超过 TTL 后 s3 空闲被淘汰，s1 仍在运行中保留
+  const evicted = sm.evictIdleSessions(t0 + 2_000);
+  assert.equal(evicted, 1);
+  assert.equal(sm.sessionCount, 1);
+
+  // 2. FinOpsGuard 限流表上限回收 + 跨天清理
+  const d1 = new Date('2026-12-26T10:00:00Z');
+  const fg = new FinOpsGuard({ maxRequestsPerMinute: 10, maxTrackedUsers: 3 }, d1);
+  fg.checkAndConsumeRequest('u1', d1);
+  fg.checkAndConsumeRequest('u2', d1);
+  fg.checkAndConsumeRequest('u3', d1);
+  fg.checkAndConsumeRequest('u4', d1);
+  assert.ok(fg.trackedUserCount <= 3);
+  const d2 = new Date('2026-12-27T00:05:00Z');
+  fg.checkAndConsumeRequest('u5', d2);
+  assert.equal(fg.trackedUserCount, 1);
+
+  // 3. UsageTracker 滑动窗口裁剪，但 totals() 累计统计保持精确，且支持 qwen-plus-latest 定价
+  const tracker = new UsageTracker(undefined, 3);
+  for (let i = 0; i < 5; i++) {
+    tracker.record('qwen-plus-latest', {
+      inputTokens: 1000,
+      outputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    });
+  }
+  assert.equal(tracker.inMemoryStepCount, 3);
+  const totals = tracker.totals();
+  assert.equal(totals.steps, 5);
+  assert.equal(totals.inputTokens, 5000);
+  assert.equal(totals.outputTokens, 2500);
+  assert.ok(totals.cost > 0);
+
+  // 4. SubAgentRegistry 淘汰已结束历史但保留运行中子 Agent
+  const subReg = new SubAgentRegistry({ maxHistoryRuns: 2 });
+  subReg.register({ id: 'r1', task: 't1', status: 'running', depth: 1, startedAt: '' });
+  subReg.complete('r1', 'done1');
+  subReg.register({ id: 'r2', task: 't2', status: 'running', depth: 1, startedAt: '' });
+  subReg.register({ id: 'r3', task: 't3', status: 'running', depth: 1, startedAt: '' });
+  subReg.complete('r3', 'done3');
+  assert.equal(subReg.getAllRuns().length, 2);
+  assert.equal(subReg.get('r1'), undefined, '最早已完成的 r1 应被淘汰');
+  assert.ok(subReg.get('r2'), '运行中的 r2 必须保留');
+  assert.ok(subReg.get('r3'));
 });

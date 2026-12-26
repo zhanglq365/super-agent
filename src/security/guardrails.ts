@@ -164,6 +164,8 @@ export interface FinOpsGuardOptions {
   dailyGlobalBudgetUsd?: number;
   /** 软配额比例（默认 0.8）：达到后建议自动降级到低成本备用模型 */
   softBudgetRatio?: number;
+  /** 限流窗口最多保留的独立 userKey 数（默认 5000，防止长期运行内存泄漏） */
+  maxTrackedUsers?: number;
 }
 
 export interface FinOpsDecision {
@@ -187,6 +189,7 @@ export class FinOpsGuard {
   private readonly dailyUserBudgetUsd: number;
   private readonly dailyGlobalBudgetUsd: number;
   private readonly softBudgetRatio: number;
+  private readonly maxTrackedUsers: number;
 
   private currentDateKey: string;
   private requestTimestamps = new Map<string, number[]>();
@@ -198,6 +201,7 @@ export class FinOpsGuard {
     this.dailyUserBudgetUsd = options.dailyUserBudgetUsd ?? 5.0;
     this.dailyGlobalBudgetUsd = options.dailyGlobalBudgetUsd ?? 50.0;
     this.softBudgetRatio = options.softBudgetRatio ?? 0.8;
+    this.maxTrackedUsers = options.maxTrackedUsers ?? 5_000;
     this.currentDateKey = now.toISOString().slice(0, 10);
   }
 
@@ -206,8 +210,31 @@ export class FinOpsGuard {
     if (key !== this.currentDateKey) {
       this.currentDateKey = key;
       this.userDailySpend.clear();
+      this.requestTimestamps.clear();
       this.globalDailySpend = 0;
     }
+  }
+
+  /** 清理超过 60s 窗口的过期 userKey，并在超限时淘汰最旧条目 */
+  pruneExpiredRateLimits(nowMs: number): void {
+    const windowStart = nowMs - 60_000;
+    for (const [key, list] of this.requestTimestamps) {
+      const active = list.filter(ts => ts > windowStart);
+      if (active.length === 0) {
+        this.requestTimestamps.delete(key);
+      } else if (active.length !== list.length) {
+        this.requestTimestamps.set(key, active);
+      }
+    }
+    while (this.requestTimestamps.size > this.maxTrackedUsers) {
+      const oldestKey = this.requestTimestamps.keys().next().value;
+      if (!oldestKey) break;
+      this.requestTimestamps.delete(oldestKey);
+    }
+  }
+
+  get trackedUserCount(): number {
+    return this.requestTimestamps.size;
   }
 
   /**
@@ -233,7 +260,11 @@ export class FinOpsGuard {
         };
       }
       history.push(nowMs);
+      this.requestTimestamps.delete(userKey);
       this.requestTimestamps.set(userKey, history);
+      if (this.requestTimestamps.size > this.maxTrackedUsers) {
+        this.pruneExpiredRateLimits(nowMs);
+      }
     }
 
     // 2. 硬预算熔断

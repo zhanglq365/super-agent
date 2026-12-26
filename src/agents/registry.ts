@@ -1,13 +1,27 @@
 import type { SubAgentRun, SubAgentConfig } from './types.js';
 import { DEFAULT_CONFIG } from './types.js';
 
+const DEFAULT_MAX_HISTORY_RUNS = 200;
+
 export class SubAgentRegistry {
   private runs = new Map<string, SubAgentRun>();
   private config: SubAgentConfig;
   private idCounter = 0;
+  private readonly maxHistoryRuns: number;
 
-  constructor(config?: Partial<SubAgentConfig>) {
+  constructor(config?: Partial<SubAgentConfig> & { maxHistoryRuns?: number }) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+    this.maxHistoryRuns = Math.max(1, config?.maxHistoryRuns ?? DEFAULT_MAX_HISTORY_RUNS);
+  }
+
+  private pruneCompletedRuns(): void {
+    if (this.runs.size <= this.maxHistoryRuns) return;
+    for (const [id, run] of this.runs) {
+      if (this.runs.size <= this.maxHistoryRuns) break;
+      if (run.status !== 'running') {
+        this.runs.delete(id);
+      }
+    }
   }
 
   generateId(): string {
@@ -29,6 +43,7 @@ export class SubAgentRegistry {
 
   register(run: SubAgentRun): void {
     this.runs.set(run.id, run);
+    this.pruneCompletedRuns();
   }
 
   complete(id: string, result: string): void {
@@ -37,6 +52,7 @@ export class SubAgentRegistry {
     run.status = 'completed';
     run.result = result;
     run.finishedAt = new Date().toISOString();
+    this.pruneCompletedRuns();
   }
 
   fail(id: string, error: string): void {
@@ -45,6 +61,7 @@ export class SubAgentRegistry {
     run.status = 'error';
     run.error = error;
     run.finishedAt = new Date().toISOString();
+    this.pruneCompletedRuns();
   }
 
   get(id: string): SubAgentRun | undefined {

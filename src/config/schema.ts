@@ -89,6 +89,10 @@ export const ServerConfigSchema = z.object({
   host: z.string().default('127.0.0.1'),
   port: z.number().min(1).max(65535).default(3001),
   apiKey: z.string().default(''),
+  /** 允许跨域访问的 Origin 白名单（默认空数组，即禁止任意跨域） */
+  corsOrigins: z.array(z.string()).default([]),
+  /** 单个 HTTP 请求体最大字节数（默认 256KB） */
+  maxBodyBytes: z.number().min(1024).max(10 * 1024 * 1024).default(256 * 1024),
 });
 
 export const FinOpsConfigSchema = z.object({

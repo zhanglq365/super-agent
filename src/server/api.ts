@@ -1,4 +1,7 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { serve, type ServerType } from '@hono/node-server';
 import type { ToolRegistry } from '../tools/registry.js';
@@ -36,6 +39,12 @@ export interface AgentApiServerOptions {
   redactOutput?: boolean;
   /** 可选 Bearer API Key；配置后所有 /api/v1/* 请求必须携带 Authorization: Bearer <apiKey> */
   apiKey?: string;
+  /** 是否强制要求配置 apiKey（生产模式默认 true；未配置时启动直接 Fail-Fast 抛错） */
+  requireAuth?: boolean;
+  /** 允许的 CORS Origin 白名单（默认空，不输出跨域放行头） */
+  corsOrigins?: string[];
+  /** 请求体最大字节数限制（默认 256KB） */
+  maxBodyBytes?: number;
   /** Trace 输出目录（默认 .traces） */
   traceDir?: string;
   /** 默认会话存储基目录 */
@@ -82,6 +91,15 @@ function generateId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** 使用 SHA-256 + timingSafeEqual 做常量时间 Bearer Token 比对，防止时序侧信道攻击 */
+function verifyBearerToken(authHeader: string, expectedKey: string): boolean {
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const provided = authHeader.slice(7);
+  const actualDigest = createHash('sha256').update(provided).digest();
+  const expectedDigest = createHash('sha256').update(expectedKey).digest();
+  return timingSafeEqual(actualDigest, expectedDigest);
+}
+
 /**
  * 构建生产级 Agent HTTP + SSE 服务网关（薄 Adapter，核心执行委托给 TurnRunner）：
  * - GET  /healthz                       存活探针
@@ -91,6 +109,14 @@ function generateId(prefix: string): string {
  * - POST /api/v1/runs/:runId/approve    提交 HITL 人工审批决策并唤醒挂起任务
  */
 export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRuntime {
+  const requireAuth = options.requireAuth ?? process.env.NODE_ENV === 'production';
+  const apiKey = options.apiKey?.trim() || undefined;
+  if (requireAuth && !apiKey) {
+    throw new Error(
+      'Refusing to start HTTP API server without SUPER_AGENT_API_KEY when requireAuth/production mode is enabled',
+    );
+  }
+
   const startedAt = Date.now();
   const app = new Hono();
   const activeRuns = new Map<string, ActiveRun>();
@@ -169,15 +195,40 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     );
   });
 
-  // ── 2. Bearer API Key 鉴权中间件（保护 /api/v1/*） ──────────────────────
+  // ── 2. 安全中间件：CORS 白名单 + 请求体大小上限 + Bearer 常量时间鉴权 ───
+
+  const corsOrigins = options.corsOrigins ?? [];
+  if (corsOrigins.length > 0) {
+    const allowedSet = new Set(corsOrigins);
+    app.use(
+      '/api/v1/*',
+      cors({
+        origin: (origin) => (allowedSet.has(origin) ? origin : ''),
+        allowMethods: ['POST', 'GET', 'OPTIONS'],
+        allowHeaders: ['Content-Type', 'Authorization'],
+      }),
+    );
+  }
+
+  const maxBodyBytes = options.maxBodyBytes ?? 256 * 1024;
+  app.use(
+    '/api/v1/*',
+    bodyLimit({
+      maxSize: maxBodyBytes,
+      onError: (c) => c.json({ error: `Payload Too Large: body exceeds ${maxBodyBytes} bytes` }, 413),
+    }),
+  );
 
   app.use('/api/v1/*', async (c, next) => {
-    if (!options.apiKey) {
+    if (!apiKey) {
+      if (requireAuth) {
+        return c.json({ error: 'Service Unavailable: API key authentication is not configured' }, 503);
+      }
       await next();
       return;
     }
     const auth = c.req.header('authorization') || '';
-    if (auth !== `Bearer ${options.apiKey}`) {
+    if (!verifyBearerToken(auth, apiKey)) {
       return c.json({ error: 'Unauthorized: missing or invalid Bearer token' }, 401);
     }
     await next();
@@ -191,11 +242,18 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
     }
 
     const sessionId = c.req.param('id');
-    let body: { input?: string; role?: Role; maxSteps?: number };
+    let body: { input?: string; role?: unknown; maxSteps?: number };
     try {
       body = await c.req.json();
     } catch {
       return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    if (body.role !== undefined) {
+      return c.json(
+        { error: 'Field "role" cannot be specified by client; role is controlled by server policy' },
+        400,
+      );
     }
 
     const inputText = typeof body.input === 'string' ? body.input.trim() : '';
@@ -241,7 +299,6 @@ export function createAgentApiServer(options: AgentApiServerOptions): AgentApiRu
           input: inputText,
           channel: 'http',
           runId,
-          role: body.role,
           maxSteps: body.maxSteps,
           signal: ac.signal,
           silent: true,

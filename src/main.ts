@@ -27,10 +27,9 @@ import { createMemoryTool } from './tools/memory-tools';
 import { debugCommands } from './commands/debug';
 import { contextCommands } from './commands/context';
 import { memoryCommands } from './commands/memory';
-import { createDashScopeEmbedder, createMockEmbedder, embed } from './rag/embedder';
+import { createDashScopeEmbedder, createMockEmbedder } from './rag/embedder';
 import { SqliteVectorStore } from './rag/sqlite-store.js';
 import { createRagTools } from './tools/rag-tools';
-import { chunkDocument } from './rag/chunker';
 import { memoryContext, ragContext } from './context/prompt-pipes';
 import { ragCommands } from './commands/rag';
 import { dreamCommands } from './commands/dream';
@@ -122,10 +121,16 @@ registry.register(...allTools);
 registry.register(createToolSearchTool(registry));
 
 // ── RAG ───────────────────────────────
-const vectorStore = new SqliteVectorStore('knowledge.db');
+const vectorStore = new SqliteVectorStore('knowledge.db', {
+  dimensions: config.rag.embeddingDims,
+  batchSize: config.rag.batchSize,
+});
 const embedFn = process.env.DASHSCOPE_API_KEY
-  ? createDashScopeEmbedder(process.env.DASHSCOPE_API_KEY)
-  : createMockEmbedder();
+  ? createDashScopeEmbedder(process.env.DASHSCOPE_API_KEY, {
+      dimensions: config.rag.embeddingDims,
+      batchSize: config.rag.batchSize,
+    })
+  : createMockEmbedder(config.rag.embeddingDims);
 if (config.rag.enabled) {
   registry.register(...createRagTools(vectorStore, embedFn));
 }
@@ -508,22 +513,11 @@ export async function startAgent() {
 
   const docsDir = config.rag.docsDir;
   if (config.rag.enabled && fs.existsSync(docsDir)) {
-    const existingSources = new Set(vectorStore.sources());
-    const files = fs.readdirSync(docsDir)
-      .filter(f => f.endsWith('.md'))
-      .filter(f => !existingSources.has(`${docsDir}/${f}`)); // 过滤已导入文档
-
-    if (files.length > 0) {
-      console.log(`  发现 ${files.length} 个文档，自动导入知识库...`);
-      for (const f of files) {
-        const path = `${docsDir}/${f}`;
-        const text = fs.readFileSync(path, 'utf-8');
-        const chunks = chunkDocument(path, text);
-        const embeddings = await embed(embedFn, chunks.map(c => c.text));
-        vectorStore.addBatch(chunks.map((c, i) => ({ chunk: c, embedding: embeddings[i] })));
-        console.log(`    ${f} → ${chunks.length} 个片段`);
-      }
-      console.log(`  知识库就绪，共 ${vectorStore.size()} 个片段\n`);
+    const summary = await vectorStore.syncDirectory(docsDir, embedFn);
+    if (summary.added.length > 0 || summary.updated.length > 0 || summary.removed.length > 0) {
+      console.log(
+        `  知识库增量同步完成：新增 ${summary.added.length}、更新 ${summary.updated.length}、清理 ${summary.removed.length}、未变 ${summary.unchanged.length}（共 ${summary.totalChunks} 个片段）\n`,
+      );
     }
   }
 

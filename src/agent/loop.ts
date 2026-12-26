@@ -20,7 +20,15 @@ export type AgentLoopEvent =
   | { type: 'context-compacted'; report: ContextGuardReport }
   | { type: 'retry'; attempt: number; maxRetries: number; delayMs: number; error: unknown }
   | { type: 'model-fallback'; fromModel: string; toModel: string; reason: string }
-  | { type: 'step-finish'; step: number; usage: StepUsage; cost?: number }
+  | {
+      type: 'step-finish';
+      step: number;
+      usage: StepUsage;
+      cost?: number;
+      totalTokens?: number;
+      tokenBudget?: number;
+      hasToolCall?: boolean;
+    }
   | { type: 'stopped'; reason: 'completed' | 'aborted' | 'loop-critical' | 'token-budget' | 'max-steps' };
 
 export interface AgentLoopOptions {
@@ -33,15 +41,12 @@ export interface AgentLoopOptions {
   maxRetries?: number;
   /** 单步 LLM 调用超时毫秒数（默认 90000；0 表示不限时） */
   stepTimeoutMs?: number;
-  tag?: string;
   maxSteps?: number;
   signal?: AbortSignal;
   trace?: LocalTraceRecorder;
   /** 父级 Span ID，用于将子 Agent 或工具触发的 agentLoop 挂接到同一棵 Trace 树下 */
   parentSpanId?: string;
   sessionId?: string;
-  /** 为 true 时抑制终端 stdout/console 直接打印，适用于后台通道、并发任务与静默测试 */
-  silent?: boolean;
   /** 达到步数上限前最后一步是否强制总结（禁用工具调用），适用于子 Agent */
   summarizeOnMaxSteps?: boolean;
   detector?: LoopDetector;
@@ -51,98 +56,44 @@ export interface AgentLoopOptions {
   onEvent?: (event: AgentLoopEvent) => void;
 }
 
-function resolveOptions(
-  optionsOrTracker?: AgentLoopOptions | UsageTracker,
-  tag?: string,
-  maxSteps?: number,
-  signal?: AbortSignal,
-  trace?: LocalTraceRecorder,
-): AgentLoopOptions {
-  if (
-    optionsOrTracker &&
-    !(optionsOrTracker instanceof UsageTracker) &&
-    typeof (optionsOrTracker as any).record !== 'function'
-  ) {
-    return optionsOrTracker as AgentLoopOptions;
-  }
-  return {
-    tracker: optionsOrTracker as UsageTracker | undefined,
-    tag,
-    maxSteps,
-    signal,
-    trace,
-  };
-}
-
+/**
+ * 纯净无头（Headless）Agent ReAct 状态机：
+ * 零终端 stdout / ANSI 耦合，所有运行状态均通过 `onEvent` 发射结构化事件，
+ * 终端展示由调用方按需挂载 `createCliLoopRenderer()` 适配器。
+ */
 export async function agentLoop(
   model: any,
   scope: ToolScope,
   messages: ModelMessage[],
   system: string,
-  options?: AgentLoopOptions,
-): Promise<void>;
-export async function agentLoop(
-  model: any,
-  scope: ToolScope,
-  messages: ModelMessage[],
-  system: string,
-  tracker?: UsageTracker,
-  tag?: string,
-  maxSteps?: number,
-  signal?: AbortSignal,
-  trace?: LocalTraceRecorder,
-): Promise<void>;
-export async function agentLoop(
-  model: any,
-  scope: ToolScope,
-  messages: ModelMessage[],
-  system: string,
-  optionsOrTracker?: AgentLoopOptions | UsageTracker,
-  tagArg?: string,
-  maxStepsArg?: number,
-  signalArg?: AbortSignal,
-  traceArg?: LocalTraceRecorder,
+  options: AgentLoopOptions = {},
 ): Promise<void> {
-  const opts = resolveOptions(optionsOrTracker, tagArg, maxStepsArg, signalArg, traceArg);
   const {
     tracker,
-    tag,
     signal,
     trace,
-    silent = false,
     summarizeOnMaxSteps = false,
     onEvent,
-  } = opts;
-  const sessionId = opts.sessionId ?? scope.getSessionId();
+  } = options;
+  const sessionId = options.sessionId ?? scope.getSessionId();
 
   let step = 0;
   let totalTokens = 0;
-  const detector = opts.detector ?? new LoopDetector();
-  const guard = opts.contextGuard === false ? undefined : (opts.contextGuard ?? new ContextGuard());
-  const prefix = tag ? `  ${tag} ` : '';
-  const stepLimit = opts.maxSteps ?? MAX_STEPS;
-  const retryLimit = opts.maxRetries ?? MAX_RETRIES;
-  const stepTimeoutMs = opts.stepTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+  const detector = options.detector ?? new LoopDetector();
+  const guard =
+    options.contextGuard === false ? undefined : (options.contextGuard ?? new ContextGuard());
+  const stepLimit = options.maxSteps ?? MAX_STEPS;
+  const retryLimit = options.maxRetries ?? MAX_RETRIES;
+  const stepTimeoutMs = options.stepTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
   let activeModel = model;
-
-  const log = (msg: string) => {
-    if (!silent) console.log(msg);
-  };
 
   while (step < stepLimit) {
     if (signal?.aborted) {
-      if (tag) log(`${prefix}已取消`);
       onEvent?.({ type: 'stopped', reason: 'aborted' });
       return;
     }
     step++;
     const isSummaryStep = summarizeOnMaxSteps && step === stepLimit && step > 1;
-
-    if (tag) {
-      log(`${prefix}Step ${step}/${stepLimit}${isSummaryStep ? ' (总结)' : ''}`);
-    } else {
-      log(`\n--- Step ${step} ---`);
-    }
 
     if (isSummaryStep) {
       messages.push({
@@ -152,26 +103,21 @@ export async function agentLoop(
     } else if (guard) {
       // 每步调用模型前先过水位线守卫：低水位零改动保 KV Cache，软水位清理旧工具输出，硬水位触发摘要
       const guardReport = await guard.beforeStep({
-        model: opts.summaryModel ?? activeModel,
+        model: options.summaryModel ?? activeModel,
         messages,
         system,
-        timestamps: opts.timestamps,
+        timestamps: options.timestamps,
         signal,
       });
       if (guardReport.action !== 'none') {
         onEvent?.({ type: 'context-compacted', report: guardReport });
-        log(
-          `  [ContextGuard:${guardReport.action}] ~${guardReport.beforeTokens} → ~${guardReport.afterTokens} tokens` +
-            (guardReport.microCleared > 0 ? ` · 清理旧工具输出 ${guardReport.microCleared} 条` : '') +
-            (guardReport.compressedCount > 0 ? ` · 摘要折叠 ${guardReport.compressedCount} 条消息` : ''),
-        );
         // 触发摘要折叠后通知调用方追加 compaction 检查点，确保重启恢复时不用重读旧历史
         if (
           guardReport.action === 'summarized' &&
           guardReport.summary &&
           guardReport.keptMessages
         ) {
-          opts.onCompaction?.({
+          options.onCompaction?.({
             summary: guardReport.summary,
             keptMessages: guardReport.keptMessages,
             compressedCount: guardReport.compressedCount,
@@ -185,11 +131,11 @@ export async function agentLoop(
       ? await trace.startSpan({
           name: `step-${step}`,
           kind: 'llm',
-          parentSpanId: opts.parentSpanId,
+          parentSpanId: options.parentSpanId,
           attributes: { step, isSummaryStep, messageCount: messages.length },
         })
       : undefined;
-    await trace?.recordStepStarted({ step, system, messages, parentSpanId: opts.parentSpanId });
+    await trace?.recordStepStarted({ step, system, messages, parentSpanId: options.parentSpanId });
 
     let hasToolCall = false;
     let fullText = '';
@@ -221,7 +167,7 @@ export async function agentLoop(
             signal: attemptSignal,
             sessionId,
             trace,
-            parentSpanId: stepSpan?.spanId ?? opts.parentSpanId,
+            parentSpanId: stepSpan?.spanId ?? options.parentSpanId,
           }),
           toolChoice: isSummaryStep ? 'none' : 'auto',
           messages,
@@ -234,7 +180,6 @@ export async function agentLoop(
         for await (const part of result.fullStream) {
           switch (part.type) {
             case 'text-delta':
-              if (!silent && !tag) process.stdout.write(part.text);
               fullText += part.text;
               onEvent?.({ type: 'text-delta', text: part.text });
               break;
@@ -249,16 +194,8 @@ export async function agentLoop(
                 input: part.input,
               });
 
-              if (tag) {
-                const argsPreview = JSON.stringify(part.input).slice(0, 80);
-                log(`${prefix}调用 ${part.toolName}(${argsPreview})`);
-              } else {
-                log(`  [调用: ${part.toolName}(${JSON.stringify(part.input)})]`);
-              }
-
               const detection = detector.detect(part.toolName, part.input);
               if (detection.stuck) {
-                log(`  ${detection.message}`);
                 onEvent?.({
                   type: 'loop-detected',
                   level: detection.level,
@@ -284,10 +221,6 @@ export async function agentLoop(
                 toolName: part.toolName,
                 output: part.output,
               });
-              const output = typeof part.output === 'string' ? part.output : JSON.stringify(part.output);
-              const isSubAgent = part.toolName === 'spawn_agent';
-              const preview = isSubAgent ? output : (output.length > 120 ? output.slice(0, 120) + '...' : output);
-              if (!tag) log(`  [结果: ${part.toolName}] ${preview}`);
 
               const matchedCall = toolCallsById.get(part.toolCallId);
               if (matchedCall) {
@@ -314,7 +247,6 @@ export async function agentLoop(
         if (retryable && attempt <= retryLimit) {
           const delay = calculateDelay(attempt);
           onEvent?.({ type: 'retry', attempt, maxRetries: retryLimit, delayMs: delay, error });
-          log(`  [重试] 第 ${attempt}/${retryLimit} 次，${delay}ms 后...`);
           await sleep(delay, signal);
           hasToolCall = false;
           fullText = '';
@@ -324,13 +256,12 @@ export async function agentLoop(
         }
 
         // 高可用模型降级：主模型重试耗尽且仍为可重试故障时，自动切换至 fallbackModel 续跑
-        if (retryable && opts.fallbackModel && activeModel !== opts.fallbackModel) {
+        if (retryable && options.fallbackModel && activeModel !== options.fallbackModel) {
           const fromId = activeModel?.modelId || 'primary-model';
-          const toId = opts.fallbackModel?.modelId || 'fallback-model';
+          const toId = options.fallbackModel?.modelId || 'fallback-model';
           const reason = error instanceof Error ? error.message : String(error);
-          activeModel = opts.fallbackModel;
+          activeModel = options.fallbackModel;
           onEvent?.({ type: 'model-fallback', fromModel: fromId, toModel: toId, reason });
-          log(`  [模型降级] ${fromId} 连续失败，已自动切换至备用模型 ${toId}`);
           hasToolCall = false;
           fullText = '';
           shouldBreak = false;
@@ -348,7 +279,6 @@ export async function agentLoop(
     }
 
     if (shouldBreak) {
-      if (!tag) log('\n[循环检测触发，Agent 已停止]');
       onEvent?.({ type: 'stopped', reason: 'loop-critical' });
       return;
     }
@@ -356,10 +286,10 @@ export async function agentLoop(
     // 记录新追加消息的时间戳，供 ContextGuard 软水位的 TTL 修剪使用
     const startIdx = messages.length;
     messages.push(...stepResponse!.messages);
-    if (opts.timestamps) {
+    if (options.timestamps) {
       const now = Date.now();
       for (let i = startIdx; i < messages.length; i++) {
-        opts.timestamps.set(i, now);
+        options.timestamps.set(i, now);
       }
     }
 
@@ -379,42 +309,33 @@ export async function agentLoop(
       text: fullText,
       outputMessages: stepResponse!.messages,
       usage: norm,
-      parentSpanId: opts.parentSpanId,
+      parentSpanId: options.parentSpanId,
     });
     const stepRecord = tracker?.record(activeModel?.modelId || 'mock-model', norm);
-    onEvent?.({ type: 'step-finish', step, usage: norm, cost: stepRecord?.cost });
     totalTokens += norm.inputTokens + norm.outputTokens + norm.cacheReadTokens + norm.cacheWriteTokens;
 
-    if (!tag && stepRecord && (norm.cacheReadTokens > 0 || norm.cacheWriteTokens > 0)) {
-      const cacheTag = norm.cacheReadTokens > 0 ? `\x1b[38;5;36m✓ cache hit\x1b[0m` : `\x1b[38;5;220m✎ cache write\x1b[0m`;
-      const detail = norm.cacheReadTokens > 0 ? `read ${norm.cacheReadTokens}` : `write ${norm.cacheWriteTokens}`;
-      log(`  [${cacheTag}] ${detail} tokens · 本步 $${stepRecord.cost.toFixed(5)}`);
-    }
+    onEvent?.({
+      type: 'step-finish',
+      step,
+      usage: norm,
+      cost: stepRecord?.cost,
+      totalTokens,
+      tokenBudget: TOKEN_BUDGET,
+      hasToolCall,
+    });
 
-    if (!tag && totalTokens > TOKEN_BUDGET * 0.9) {
-      log(`  [Token] ${totalTokens}/${TOKEN_BUDGET} (${Math.round(totalTokens / TOKEN_BUDGET * 100)}%)`);
-    }
     if (totalTokens > TOKEN_BUDGET) {
-      if (!tag) log('\n[Token 预算耗尽]');
       onEvent?.({ type: 'stopped', reason: 'token-budget' });
       return;
     }
 
     if (!hasToolCall) {
-      if (!tag && fullText) log('');
       onEvent?.({ type: 'stopped', reason: 'completed' });
       return;
     }
-
-    if (!tag) log('  → 继续下一步...');
   }
 
   if (step >= stepLimit) {
-    if (tag) {
-      log(`${prefix}达到步数上限 (${stepLimit})`);
-    } else {
-      log('\n[达到最大步数]');
-    }
     onEvent?.({ type: 'stopped', reason: 'max-steps' });
   }
 }

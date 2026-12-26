@@ -284,7 +284,6 @@ test('层级化 Trace Span 树：串联主 Agent → spawn_agent → Sub-Agent �
     const messages: ModelMessage[] = [{ role: 'user', content: '派子任务查天气' }];
     await agentLoop(model, rootScope, messages, 'test', {
       trace,
-      silent: true,
       contextGuard: false,
     });
     await trace.finish('completed');

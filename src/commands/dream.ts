@@ -1,5 +1,6 @@
 import { type ModelMessage } from 'ai';
 import { agentLoop } from '../agent/loop.js';
+import { createCliLoopRenderer } from '../agent/cli-renderer.js';
 import type { CommandHandler } from './index.js';
 
 const DREAM_PROMPT = [
@@ -36,7 +37,10 @@ export const dreamCommands: CommandHandler[] = [
     const currentSystem = ctx.builder.build(ctx.makePromptCtx());
     const beforeLen = ctx.messages.length;
 
-    agentLoop(ctx.model, ctx.registry, ctx.messages, currentSystem, ctx.tracker).then(() => {
+    agentLoop(ctx.model, ctx.registry, ctx.messages, currentSystem, {
+      tracker: ctx.tracker,
+      onEvent: createCliLoopRenderer(),
+    }).then(() => {
       const newMessages = ctx.messages.slice(beforeLen);
       const now = Date.now();
       for (let i = beforeLen; i < ctx.messages.length; i++) ctx.timestamps.set(i, now);

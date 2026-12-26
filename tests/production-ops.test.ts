@@ -162,7 +162,6 @@ test('高可用模型降级：主模型连续 503 重试耗尽后自动切换至
   await agentLoop(primaryModel, registry.createScope(), messages, 'test', {
     fallbackModel,
     maxRetries: 1,
-    silent: true,
     contextGuard: false,
     onEvent: (ev) => {
       if (ev.type === 'model-fallback') {
@@ -339,7 +338,6 @@ test('P1-2 超时与取消加固：精准状态码判定、sleep 可取消、LLM
     fallbackModel: fallback,
     maxRetries: 0,
     stepTimeoutMs: 60,
-    silent: true,
     contextGuard: false,
   });
   assert.match(JSON.stringify(msgs[msgs.length - 1].content), /超时降级成功/);

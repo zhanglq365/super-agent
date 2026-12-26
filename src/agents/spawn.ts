@@ -5,6 +5,7 @@ import type { SpawnRequest } from './types.js';
 import type { UsageTracker } from '../usage/tracker.js';
 import type { LocalTraceRecorder } from '../trace/recorder.js';
 import { agentLoop } from '../agent/loop.js';
+import { createCliLoopRenderer } from '../agent/cli-renderer.js';
 import { extractLastAssistantText } from '../runtime/turn-runner.js';
 
 export interface SystemPromptBuildContext {
@@ -113,12 +114,11 @@ export async function spawnAgent(
       tracker: ctx.tracker,
       trace: ctx.trace,
       parentSpanId: subSpan?.spanId ?? ctx.parentSpanId,
-      tag,
       maxSteps: SUB_AGENT_MAX_STEPS,
       signal: combinedSignal,
       sessionId: childScope.getSessionId(),
-      silent: ctx.silent,
       summarizeOnMaxSteps: true,
+      onEvent: ctx.silent ? undefined : createCliLoopRenderer({ tag }),
     });
 
     if (combinedSignal.aborted) {

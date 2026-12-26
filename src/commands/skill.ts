@@ -1,5 +1,6 @@
 import { type ModelMessage } from 'ai';
 import { agentLoop } from '../agent/loop.js';
+import { createCliLoopRenderer } from '../agent/cli-renderer.js';
 import type { CommandHandler } from './index.js';
 import type { SkillLoader } from '../skills/loader.js';
 
@@ -97,6 +98,7 @@ export function createSkillCommands(skillLoader: SkillLoader, activeSkills: Set<
       agentLoop(ctx.model, ctx.registry, ctx.messages, currentSystem, {
         tracker: ctx.tracker,
         timestamps: ctx.timestamps,
+        onEvent: createCliLoopRenderer(),
       }).then(() => {
         const newMessages = ctx.messages.slice(beforeLen);
         const now = Date.now();

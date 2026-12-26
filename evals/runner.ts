@@ -107,7 +107,6 @@ export async function runEvalSuite(cases: EvalCase[] = DEFAULT_EVAL_CASES): Prom
       let stopReason = 'completed';
 
       await agentLoop(model, scope, messages, 'You are Super Agent under evaluation.', {
-        silent: true,
         maxSteps: 12,
         sessionId: scope.getSessionId(),
         contextGuard: false,

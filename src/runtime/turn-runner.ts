@@ -6,6 +6,7 @@ import type { ApprovalProvider } from '../security/approval.js';
 import type { Role } from '../security/roles.js';
 import type { SessionManager, ManagedSession } from '../session/manager.js';
 import { agentLoop, type AgentLoopEvent } from '../agent/loop.js';
+import { createCliLoopRenderer } from '../agent/cli-renderer.js';
 import { LocalTraceRecorder } from '../trace/recorder.js';
 import {
   checkInputGuardrail,
@@ -227,12 +228,19 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
             // 重置游标至 keptMessages.length 可避免结束时重复 append 同一批消息。
             let persistedCursor = session.messages.length;
             let stopReason = 'completed';
+            const cliRenderer = !req.silent
+              ? createCliLoopRenderer({ tag: req.tag })
+              : undefined;
             const streamRedactor = shouldRedact ? new StreamingRedactor() : undefined;
+            const emitOutEvent = (ev: AgentLoopEvent) => {
+              cliRenderer?.(ev);
+              req.onEvent?.(ev);
+            };
             const flushRedactedText = () => {
-              if (!streamRedactor || !req.onEvent) return;
+              if (!streamRedactor || (!req.onEvent && !cliRenderer)) return;
               const remaining = streamRedactor.flush();
               if (remaining) {
-                req.onEvent({ type: 'text-delta', text: remaining });
+                emitOutEvent({ type: 'text-delta', text: remaining });
               }
             };
 
@@ -245,8 +253,6 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
                 maxSteps: req.maxSteps,
                 signal: ac.signal,
                 sessionId: req.sessionId,
-                silent: req.silent,
-                tag: req.tag,
                 timestamps: session.timestamps,
                 contextGuard: session.contextGuard,
                 onCompaction: ({ summary, keptMessages }) => {
@@ -260,20 +266,20 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
                   if (ev.type === 'stopped') {
                     stopReason = ev.reason;
                   }
-                  if (!req.onEvent) return;
+                  if (!req.onEvent && !cliRenderer) return;
                   if (streamRedactor && ev.type === 'text-delta') {
                     const safeChunk = streamRedactor.push(ev.text);
                     if (safeChunk) {
-                      req.onEvent({ ...ev, text: safeChunk });
+                      emitOutEvent({ ...ev, text: safeChunk });
                     }
                     return;
                   }
                   flushRedactedText();
                   if (shouldRedact && ev.type === 'tool-result' && typeof ev.output === 'string') {
-                    req.onEvent({ ...ev, output: redactSensitiveOutput(ev.output) });
+                    emitOutEvent({ ...ev, output: redactSensitiveOutput(ev.output) });
                     return;
                   }
-                  req.onEvent(ev);
+                  emitOutEvent(ev);
                 },
               });
               flushRedactedText();

@@ -126,13 +126,13 @@ describe('上下文生命周期闭环与 KV-Cache 稳定性测试 (Step 3)', () 
       const tracker = new UsageTracker();
       const messages: ModelMessage[] = [{ role: 'user', content: '你好' }];
 
-      await agentLoop(mockModel, scope, messages, sysTurn1, { tracker, silent: true });
+      await agentLoop(mockModel, scope, messages, sysTurn1, { tracker });
       const afterTurn1 = tracker.totals();
       assert.ok(afterTurn1.cacheWriteTokens > 500);
       assert.equal(afterTurn1.cacheReadTokens, 0);
 
       messages.push({ role: 'user', content: `${reminder}\n\n继续下一轮对话` });
-      await agentLoop(mockModel, scope, messages, buildSys(messages.length), { tracker, silent: true });
+      await agentLoop(mockModel, scope, messages, buildSys(messages.length), { tracker });
       const afterTurn2 = tracker.totals();
       assert.ok(afterTurn2.cacheReadTokens > 500, '第 2 轮应命中前缀缓存');
       assert.equal(afterTurn2.cacheWriteTokens, afterTurn1.cacheWriteTokens, '第 2 轮不应重新触发 cacheWrite');
@@ -311,7 +311,6 @@ describe('上下文生命周期闭环与 KV-Cache 稳定性测试 (Step 3)', () 
 
       const compactionEvents: AgentLoopEvent[] = [];
       await agentLoop(model, catalog.createScope({ sessionId: 'checkpoint-sess' }), messages, '精简系统提示', {
-        silent: true,
         timestamps,
         contextGuard: guard,
         onEvent: (e) => {

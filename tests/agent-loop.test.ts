@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ModelMessage } from 'ai';
 import { agentLoop } from '../src/agent/loop.js';
+import { createCliLoopRenderer } from '../src/agent/cli-renderer.js';
 import { ToolRegistry } from '../src/tools/registry.js';
 import { weatherTool } from '../src/tools/index.js';
 import { UsageTracker, normalizeUsage } from '../src/usage/tracker.js';
@@ -46,7 +47,11 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
         model: 'mock-model',
       });
 
-      await agentLoop(model, registry.createScope(), messages, '你是测试助手', tracker, 'test', 5, undefined, trace);
+      await agentLoop(model, registry.createScope(), messages, '你是测试助手', {
+        tracker,
+        maxSteps: 5,
+        trace,
+      });
       await trace.finish('completed');
 
       assert.equal(model.doStreamCalls.length, 2);
@@ -79,7 +84,7 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
     ]);
 
     const messages: ModelMessage[] = [{ role: 'user', content: '你好' }];
-    await agentLoop(model, registry.createScope(), messages, '你是测试助手', undefined, 'retry-test');
+    await agentLoop(model, registry.createScope(), messages, '你是测试助手');
 
     assert.equal(model.doStreamCalls.length, 2);
     assert.equal(messages.length, 2);
@@ -97,7 +102,7 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
     const model = createScriptedModel(repeatedSteps);
 
     const messages: ModelMessage[] = [{ role: 'user', content: '一直查上海天气' }];
-    await agentLoop(model, registry.createScope(), messages, '你是测试助手', undefined, 'loop-test', 15);
+    await agentLoop(model, registry.createScope(), messages, '你是测试助手', { maxSteps: 15 });
 
     assert.ok(model.doStreamCalls.length < 10, `应在耗尽剧本前触发熔断，实际调用 ${model.doStreamCalls.length} 次`);
     const hasWarningReminder = messages.some(
@@ -118,12 +123,12 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
 
     const scope = registry.createScope();
     const turn1: ModelMessage[] = [{ role: 'user', content: '你好' }];
-    await agentLoop(mockModel, scope, turn1, longStaticSystem, tracker, 'mock-1');
+    await agentLoop(mockModel, scope, turn1, longStaticSystem, { tracker });
     assert.ok(tracker.totals().cacheWriteTokens >= 512, '首轮应产生 cacheWriteTokens');
     assert.equal(tracker.totals().cacheReadTokens, 0);
 
     const turn2: ModelMessage[] = [...turn1, { role: 'user', content: '再聊一句' }];
-    await agentLoop(mockModel, scope, turn2, longStaticSystem, tracker, 'mock-2');
+    await agentLoop(mockModel, scope, turn2, longStaticSystem, { tracker });
     assert.ok(tracker.totals().cacheReadTokens >= 512, '相同静态前缀的第二轮应命中 cacheReadTokens');
   });
 
@@ -156,5 +161,32 @@ describe('agentLoop 状态机与轨迹回放测试', () => {
       cacheReadTokens: 750,
       cacheWriteTokens: 0,
     });
+  });
+
+  it('createCliLoopRenderer 适配器将无头事件流渲染为终端日志与流式文本', () => {
+    const lines: string[] = [];
+    const chunks: string[] = [];
+    const renderer = createCliLoopRenderer({
+      log: (line) => lines.push(line),
+      writeStdout: (text) => chunks.push(text),
+    });
+
+    renderer({ type: 'step-start', step: 1, maxSteps: 5, isSummaryStep: false });
+    renderer({ type: 'text-delta', text: '你好' });
+    renderer({ type: 'text-delta', text: '世界' });
+    renderer({
+      type: 'step-finish',
+      step: 1,
+      usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: 0 },
+      cost: 0.001,
+      totalTokens: 115,
+      tokenBudget: 200_000,
+      hasToolCall: false,
+    });
+    renderer({ type: 'stopped', reason: 'completed' });
+
+    assert.equal(chunks.join(''), '你好世界');
+    assert.ok(lines.some(l => l.includes('--- Step 1 ---')));
+    assert.ok(lines.some(l => l.includes('cache hit') && l.includes('read 100')));
   });
 });

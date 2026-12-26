@@ -110,11 +110,11 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
     const m5: ModelMessage[] = [{ role: 'user', content: 'normal-2' }];
 
     await Promise.all([
-      agentLoop(loopModel, scopeLoop, m1, 'sys', { silent: true, maxSteps: 15 }),
-      agentLoop(guestModel, scopeGuest, m2, 'sys', { silent: true }),
-      agentLoop(mcpModel, scopeMcp, m3, 'sys', { silent: true }),
-      agentLoop(makeNormalModel('s4'), scopeNormal1, m4, 'sys', { silent: true }),
-      agentLoop(makeNormalModel('s5'), scopeNormal2, m5, 'sys', { silent: true }),
+      agentLoop(loopModel, scopeLoop, m1, 'sys', { maxSteps: 15 }),
+      agentLoop(guestModel, scopeGuest, m2, 'sys'),
+      agentLoop(mcpModel, scopeMcp, m3, 'sys'),
+      agentLoop(makeNormalModel('s4'), scopeNormal1, m4, 'sys'),
+      agentLoop(makeNormalModel('s5'), scopeNormal2, m5, 'sys'),
     ]);
 
     // s1 被熔断停止（未耗尽 12 步）
@@ -345,7 +345,6 @@ describe('多会话并发状态隔离与串行队列压测 (Step 2)', () => {
       () =>
         agentLoop(model, collaboratorScope, messages, 'sys', {
           signal: parentAbort.signal,
-          silent: true,
         }),
       (err: any) => err?.name === 'AbortError' || parentAbort.signal.aborted,
     );
